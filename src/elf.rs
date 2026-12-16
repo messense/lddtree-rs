@@ -12,7 +12,15 @@ use goblin::{
 use crate::{BinaryFormat, InspectDylib};
 
 const EM_LOONGARCH: u16 = 258;
+const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x200;
 const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+
+fn arm_is_hard_float(elf: &Elf<'_>) -> bool {
+    (elf.header.e_flags & EF_ARM_ABI_FLOAT_HARD) != 0
+        || elf
+            .interpreter
+            .is_some_and(|interp| interp.contains("armhf"))
+}
 
 pub(crate) fn elf_is_compatible(expected: &Elf<'_>, candidate: &Elf<'_>) -> bool {
     if expected.is_64 != candidate.is_64 {
@@ -23,6 +31,18 @@ pub(crate) fn elf_is_compatible(expected: &Elf<'_>, candidate: &Elf<'_>) -> bool
     }
     if expected.header.e_machine != candidate.header.e_machine {
         return false;
+    }
+    if expected.header.e_machine == EM_ARM {
+        let expected_hard = arm_is_hard_float(expected);
+        let candidate_hard = arm_is_hard_float(candidate);
+        let expected_soft = (expected.header.e_flags & EF_ARM_ABI_FLOAT_SOFT) != 0;
+        let candidate_soft = (candidate.header.e_flags & EF_ARM_ABI_FLOAT_SOFT) != 0;
+        if expected_hard != candidate_hard
+            || (expected_hard && candidate_soft)
+            || (expected_soft && candidate_hard)
+        {
+            return false;
+        }
     }
     let compatible_osabis = &[ELFOSABI_NONE, ELFOSABI_GNU];
     let osabi1 = expected.header.e_ident[EI_OSABI];
@@ -73,16 +93,10 @@ pub(crate) fn elf_default_search_dirs(elf: &Elf<'_>) -> Vec<String> {
             push_32_defaults(&mut dirs);
         }
         EM_ARM => {
-            let is_hard_float = (elf.header.e_flags & EF_ARM_ABI_FLOAT_HARD) != 0
-                || elf
-                    .interpreter
-                    .is_some_and(|interp| interp.contains("armhf"));
-            if is_hard_float {
+            if arm_is_hard_float(elf) {
                 push_multiarch(&mut dirs, "arm-linux-gnueabihf");
-                push_multiarch(&mut dirs, "arm-linux-gnueabi");
             } else {
                 push_multiarch(&mut dirs, "arm-linux-gnueabi");
-                push_multiarch(&mut dirs, "arm-linux-gnueabihf");
             }
             push_32_defaults(&mut dirs);
         }
@@ -180,8 +194,14 @@ pub(crate) fn expand_elf_search_entry(entry: &str, origin: Option<&str>) -> Opti
                 let close = after_brace.find('}')?;
                 let token = &after_brace[..close];
                 if token == "ORIGIN" {
-                    out.push_str(origin?);
-                    i += 2 + close + 1;
+                    let origin = origin?;
+                    let next_idx = i + 2 + close + 1;
+                    if origin == "/" && bytes.get(next_idx) == Some(&b'/') {
+                        i = next_idx;
+                    } else {
+                        out.push_str(origin);
+                        i = next_idx;
+                    }
                 } else {
                     return None;
                 }
@@ -196,8 +216,13 @@ pub(crate) fn expand_elf_search_entry(entry: &str, origin: Option<&str>) -> Opti
                 }
                 let token = &entry[i + 1..end];
                 if token == "ORIGIN" {
-                    out.push_str(origin?);
-                    i = end;
+                    let origin = origin?;
+                    if origin == "/" && bytes.get(end) == Some(&b'/') {
+                        i = end;
+                    } else {
+                        out.push_str(origin);
+                        i = end;
+                    }
                 } else {
                     return None;
                 }

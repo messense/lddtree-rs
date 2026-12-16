@@ -58,7 +58,7 @@ let deps = DependencyAnalyzer::new("/path/to/sysroot".into())
 
 ### Strict sysroot isolation
 
-Enable `strict_sysroot(true)` when auditing cross-compiled ELF binaries against a staged target filesystem. In strict mode, ELF resolution resolves absolute and relative symlinks against `root` and rejects traversal above `root`. It ignores host `LD_LIBRARY_PATH`, host `/etc/ld.so.conf`, and the host working directory. Call `analyze_with_diagnostics` to inspect rejected candidates such as architecture mismatches or blocked symlinks.
+Enable `strict_sysroot(true)` when auditing cross-compiled ELF binaries against a staged target filesystem. In strict mode, ELF resolution resolves absolute and relative symlinks against `root` and rejects traversal above `root`. It ignores host `LD_LIBRARY_PATH`, host `/etc/ld.so.conf`, and the host working directory. Set `use_ld_so_conf(false)` to skip target `/etc/ld.so.conf` and `/etc/ld-musl-<arch>.path` files inside `root` while keeping target default directories and explicit library paths. Call `analyze_with_diagnostics` to inspect rejected candidates in `report.rejected_candidates` and raw `DT_NEEDED` dependency edges in `report.edges`.
 
 ```rust,no_run
 use lddtree::DependencyAnalyzer;

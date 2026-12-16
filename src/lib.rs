@@ -68,6 +68,20 @@ pub struct AnalysisReport {
     pub tree: DependencyTree,
     /// Candidate paths that were inspected and rejected for a library or interpreter name.
     pub rejected_candidates: HashMap<String, Vec<RejectedCandidate>>,
+    /// Raw `DT_NEEDED` dependency edges discovered during strict ELF traversal.
+    pub edges: Vec<DependencyEdge>,
+}
+
+/// A `DT_NEEDED` dependency edge discovered during strict ELF traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DependencyEdge {
+    /// Requesting object key in `DependencyTree::libraries`, or `None` for the root binary.
+    pub from: Option<String>,
+    /// Raw `DT_NEEDED` entry as declared in the requesting object.
+    pub needed: String,
+    /// Key in `DependencyTree::libraries` and `AnalysisReport::rejected_candidates`.
+    pub library_key: String,
 }
 
 /// A candidate file or path rejected while resolving a dependency.
@@ -104,6 +118,10 @@ pub enum RejectionReason {
         expected_osabi: u8,
         /// Candidate `EI_OSABI`.
         found_osabi: u8,
+        /// Expected ELF `e_flags` from the root binary.
+        expected_flags: u32,
+        /// Candidate ELF `e_flags`.
+        found_flags: u32,
     },
     /// Candidate file could not be parsed as a valid ELF object.
     InvalidElf,
@@ -140,6 +158,7 @@ pub struct DependencyAnalyzer {
     additional_ld_paths: Vec<PathBuf>,
     root: PathBuf,
     strict_sysroot: bool,
+    use_ld_so_conf: bool,
     /// Path to the main executable being analyzed (used for @executable_path on macOS)
     executable_path: Option<PathBuf>,
 }
@@ -162,6 +181,7 @@ impl DependencyAnalyzer {
             additional_ld_paths: Vec::new(),
             root,
             strict_sysroot: false,
+            use_ld_so_conf: true,
             executable_path: None,
         }
     }
@@ -178,7 +198,12 @@ impl DependencyAnalyzer {
     /// - Ignores empty search entries, relative search paths, relative `DT_NEEDED`
     ///   paths, and unsupported dynamic string tokens (`$LIB`, `${PLATFORM}`).
     /// - Applies ELF `DT_RPATH` inheritance and `DT_RUNPATH` direct-only precedence
-    ///   (`DT_RUNPATH` causes `DT_RPATH` on the same object to be ignored).
+    ///   (`DT_RUNPATH` causes `DT_RPATH` and inherited `DT_RPATH` to be ignored for that
+    ///   object's direct dependencies).
+    /// - Reads target `/etc/ld.so.conf` or `/etc/ld-musl-<arch>.path` inside `root`
+    ///   unless disabled with [`use_ld_so_conf(false)`](Self::use_ld_so_conf).
+    /// - Populates [`AnalysisReport::edges`] with each declared `DT_NEEDED` entry and
+    ///   its resolved key in [`DependencyTree::libraries`].
     /// - Treats `add_library_path` and `library_paths` entries as target paths
     ///   inside `root` (stripping a leading `root` prefix automatically so paths
     ///   are not double-prefixed, and never reading outside `root`).
@@ -251,6 +276,18 @@ impl DependencyAnalyzer {
     /// ```
     pub fn strict_sysroot(mut self, strict: bool) -> Self {
         self.strict_sysroot = strict;
+        self
+    }
+
+    /// Control whether target loader configuration files inside `root` are read.
+    ///
+    /// Applies only in [`strict_sysroot`](Self::strict_sysroot) mode. Setting this
+    /// to `false` skips target `/etc/ld.so.conf` and `/etc/ld-musl-<arch>.path`
+    /// inside `root`. Target default directories and paths added with
+    /// [`add_library_path`](Self::add_library_path) or
+    /// [`library_paths`](Self::library_paths) remain active. Defaults to `true`.
+    pub fn use_ld_so_conf(mut self, enabled: bool) -> Self {
+        self.use_ld_so_conf = enabled;
         self
     }
 
@@ -339,6 +376,7 @@ impl DependencyAnalyzer {
                     Ok(AnalysisReport {
                         tree,
                         rejected_candidates: HashMap::new(),
+                        edges: Vec::new(),
                     })
                 }
                 Object::PE(pe) => {
@@ -347,6 +385,7 @@ impl DependencyAnalyzer {
                     Ok(AnalysisReport {
                         tree,
                         rejected_candidates: HashMap::new(),
+                        edges: Vec::new(),
                     })
                 }
                 _ => Err(Error::UnsupportedBinary),
@@ -375,6 +414,7 @@ impl DependencyAnalyzer {
         Ok(AnalysisReport {
             tree,
             rejected_candidates: HashMap::new(),
+            edges: Vec::new(),
         })
     }
 
@@ -426,9 +466,13 @@ impl DependencyAnalyzer {
     ) -> Result<AnalysisReport, Error> {
         let mut conf_and_default_dirs = Vec::new();
         if let Some(arch) = elf::elf_musl_arch(root_elf) {
-            let path_file = format!("/etc/ld-musl-{arch}.path");
-            let configured = ld_so_conf::parse_musl_ld_path_in_sysroot(sysroot, &path_file)
-                .filter(|dirs| !dirs.is_empty());
+            let configured = if self.use_ld_so_conf {
+                let path_file = format!("/etc/ld-musl-{arch}.path");
+                ld_so_conf::parse_musl_ld_path_in_sysroot(sysroot, &path_file)
+                    .filter(|dirs| !dirs.is_empty())
+            } else {
+                None
+            };
             let dirs = configured.unwrap_or_else(|| {
                 vec![
                     "/lib".to_string(),
@@ -438,10 +482,12 @@ impl DependencyAnalyzer {
             });
             push_unique(&mut conf_and_default_dirs, dirs);
         } else {
-            push_unique(
-                &mut conf_and_default_dirs,
-                ld_so_conf::parse_ld_so_conf_in_sysroot(sysroot, "/etc/ld.so.conf"),
-            );
+            if self.use_ld_so_conf {
+                push_unique(
+                    &mut conf_and_default_dirs,
+                    ld_so_conf::parse_ld_so_conf_in_sysroot(sysroot, "/etc/ld.so.conf"),
+                );
+            }
             push_unique(
                 &mut conf_and_default_dirs,
                 elf::elf_default_search_dirs(root_elf),
@@ -463,62 +509,67 @@ impl DependencyAnalyzer {
             &[],
         );
 
-        let needed: Vec<String> = root_elf.libraries.iter().map(ToString::to_string).collect();
-        let mut libraries: HashMap<String, Library> = HashMap::new();
-        let mut rejected_candidates: HashMap<String, Vec<RejectedCandidate>> = HashMap::new();
-
-        let mut expanded_realpaths: HashSet<PathBuf> = HashSet::new();
-        if let Ok(canon) = fs::canonicalize(open_path) {
-            expanded_realpaths.insert(canon);
-        }
-        expanded_realpaths.insert(open_path.to_path_buf());
-
         struct QueueItem {
-            lib_name: String,
-            declaring_origin: Option<String>,
+            library_key: String,
+            expanded_target: Option<String>,
             direct_search: Vec<String>,
             inherited_rpaths: Vec<String>,
         }
 
-        let mut queue: VecDeque<QueueItem> = needed
-            .iter()
-            .map(|dep| QueueItem {
-                lib_name: dep.clone(),
-                declaring_origin: root_origin.clone(),
+        let mut needed: Vec<String> = Vec::with_capacity(root_elf.libraries.len());
+        let mut edges: Vec<DependencyEdge> = Vec::new();
+        let mut queue: VecDeque<QueueItem> = VecDeque::new();
+        for raw_dep in &root_elf.libraries {
+            let (library_key, expanded_target) =
+                resolve_dependency_key(raw_dep, root_origin.as_deref());
+            needed.push(library_key.clone());
+            edges.push(DependencyEdge {
+                from: None,
+                needed: (*raw_dep).to_string(),
+                library_key: library_key.clone(),
+            });
+            queue.push_back(QueueItem {
+                library_key,
+                expanded_target,
                 direct_search: root_ctx.direct_search.clone(),
                 inherited_rpaths: root_ctx.next_inherited.clone(),
-            })
-            .collect();
+            });
+        }
+
+        let mut libraries: HashMap<String, Library> = HashMap::new();
+        let mut rejected_candidates: HashMap<String, Vec<RejectedCandidate>> = HashMap::new();
+
+        let mut expanded_realpaths: HashSet<(PathBuf, Option<String>)> = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(open_path) {
+            expanded_realpaths.insert((canon, root_origin.clone()));
+        }
+        expanded_realpaths.insert((open_path.to_path_buf(), root_origin));
 
         while let Some(item) = queue.pop_front() {
-            if libraries.contains_key(&item.lib_name) {
+            if libraries.contains_key(&item.library_key) {
                 continue;
             }
 
             let mut rejected = Vec::new();
-            let candidate_targets: Vec<String> = if item.lib_name.contains('/') {
-                match elf::expand_elf_search_entry(&item.lib_name, item.declaring_origin.as_deref())
-                {
-                    Some(target_path) => vec![target_path],
-                    None => {
-                        rejected.push(RejectedCandidate {
-                            path: None,
-                            target_path: None,
-                            reason: RejectionReason::PathResolution(format!(
-                                "cannot resolve target path for dependency: {}",
-                                item.lib_name
-                            )),
-                        });
-                        Vec::new()
-                    }
-                }
-            } else if !is_valid_library_soname(&item.lib_name) {
+            let candidate_targets: Vec<String> = if let Some(target_path) = item.expanded_target {
+                vec![target_path]
+            } else if item.library_key.contains('/') {
+                rejected.push(RejectedCandidate {
+                    path: None,
+                    target_path: None,
+                    reason: RejectionReason::PathResolution(format!(
+                        "cannot resolve target path for dependency: {}",
+                        item.library_key
+                    )),
+                });
+                Vec::new()
+            } else if !is_valid_library_soname(&item.library_key) {
                 rejected.push(RejectedCandidate {
                     path: None,
                     target_path: None,
                     reason: RejectionReason::PathResolution(format!(
                         "invalid library name: {}",
-                        item.lib_name
+                        item.library_key
                     )),
                 });
                 Vec::new()
@@ -530,7 +581,7 @@ impl DependencyAnalyzer {
                     .chain(conf_and_default_dirs.iter())
                     .chain(additional_dirs.iter())
                 {
-                    push_unique(&mut targets, [join_target_path(dir, &item.lib_name)]);
+                    push_unique(&mut targets, [join_target_path(dir, &item.library_key)]);
                 }
                 targets
             };
@@ -565,11 +616,18 @@ impl DependencyAnalyzer {
             }
 
             if !rejected.is_empty() {
-                rejected_candidates.insert(item.lib_name.clone(), rejected);
+                rejected_candidates.insert(item.library_key.clone(), rejected);
             }
 
             if let Some((candidate_target, resolved, cand_info)) = resolved_entry {
-                let child_origin = target_parent(&resolved.target_path);
+                let child_origin = target_parent(&candidate_target).map(|dir| {
+                    sysroot
+                        .resolve_dir(&dir)
+                        .ok()
+                        .flatten()
+                        .map(|resolved_dir| resolved_dir.target_path)
+                        .unwrap_or(dir)
+                });
                 let rpath_refs: Vec<&str> = cand_info.rpaths.iter().map(String::as_str).collect();
                 let runpath_refs: Vec<&str> =
                     cand_info.runpaths.iter().map(String::as_str).collect();
@@ -580,23 +638,38 @@ impl DependencyAnalyzer {
                     &item.inherited_rpaths,
                 );
 
-                let child_needed = cand_info.needed;
                 let host_realpath = resolved.host_path;
+                let mut child_needed = Vec::with_capacity(cand_info.needed.len());
+                let mut pending_children = Vec::with_capacity(cand_info.needed.len());
+                for raw_dep in cand_info.needed {
+                    let (dep_key, expanded_target) =
+                        resolve_dependency_key(&raw_dep, child_origin.as_deref());
+                    child_needed.push(dep_key.clone());
+                    edges.push(DependencyEdge {
+                        from: Some(item.library_key.clone()),
+                        needed: raw_dep,
+                        library_key: dep_key.clone(),
+                    });
+                    pending_children.push((dep_key, expanded_target));
+                }
+
+                let should_expand =
+                    expanded_realpaths.insert((host_realpath.clone(), child_origin));
                 let library = Library {
-                    name: item.lib_name.clone(),
+                    name: item.library_key.clone(),
                     path: sysroot.candidate_host_path(&candidate_target),
-                    realpath: Some(host_realpath.clone()),
-                    needed: child_needed.clone(),
+                    realpath: Some(host_realpath),
+                    needed: child_needed,
                     rpath: child_ctx.reported_rpath,
                 };
-                libraries.insert(item.lib_name, library);
+                libraries.insert(item.library_key, library);
 
-                if expanded_realpaths.insert(host_realpath) {
-                    for dep in child_needed {
-                        if !libraries.contains_key(&dep) {
+                if should_expand {
+                    for (dep_key, expanded_target) in pending_children {
+                        if !libraries.contains_key(&dep_key) {
                             queue.push_back(QueueItem {
-                                lib_name: dep,
-                                declaring_origin: child_origin.clone(),
+                                library_key: dep_key,
+                                expanded_target,
                                 direct_search: child_ctx.direct_search.clone(),
                                 inherited_rpaths: child_ctx.next_inherited.clone(),
                             });
@@ -605,13 +678,13 @@ impl DependencyAnalyzer {
                 }
             } else {
                 let fallback_path = rejected_candidates
-                    .get(&item.lib_name)
+                    .get(&item.library_key)
                     .and_then(|list| list.iter().find_map(|cand| cand.path.clone()))
-                    .unwrap_or_else(|| PathBuf::from(&item.lib_name));
+                    .unwrap_or_else(|| PathBuf::from(&item.library_key));
                 libraries.insert(
-                    item.lib_name.clone(),
+                    item.library_key.clone(),
                     Library {
-                        name: item.lib_name,
+                        name: item.library_key,
                         path: fallback_path,
                         realpath: None,
                         needed: Vec::new(),
@@ -734,6 +807,7 @@ impl DependencyAnalyzer {
                 rpath: root_ctx.reported_rpath,
             },
             rejected_candidates,
+            edges,
         })
     }
 
@@ -1430,6 +1504,20 @@ fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+fn resolve_dependency_key(
+    raw_needed: &str,
+    declaring_origin: Option<&str>,
+) -> (String, Option<String>) {
+    if raw_needed.contains('/') {
+        match elf::expand_elf_search_entry(raw_needed, declaring_origin) {
+            Some(expanded) => (expanded.clone(), Some(expanded)),
+            None => (raw_needed.to_string(), None),
+        }
+    } else {
+        (raw_needed.to_string(), None)
+    }
+}
+
 struct ElfSearchContext {
     direct_search: Vec<String>,
     next_inherited: Vec<String>,
@@ -1456,11 +1544,8 @@ fn compute_elf_search_context(
 
     if !elf_runpaths.is_empty() {
         let own_runpaths = expand_entries(elf_runpaths);
-        let mut direct_search = Vec::new();
-        push_unique(&mut direct_search, inherited_rpaths.iter().cloned());
-        push_unique(&mut direct_search, own_runpaths.iter().cloned());
         ElfSearchContext {
-            direct_search,
+            direct_search: own_runpaths.clone(),
             next_inherited: inherited_rpaths.to_vec(),
             reported_rpath: own_runpaths,
         }
@@ -1518,6 +1603,8 @@ fn inspect_elf_candidate(
                     found_little_endian: cand_elf.little_endian,
                     expected_osabi: root_elf.header.e_ident[EI_OSABI],
                     found_osabi: cand_elf.header.e_ident[EI_OSABI],
+                    expected_flags: root_elf.header.e_flags,
+                    found_flags: cand_elf.header.e_flags,
                 })
             }
         }
