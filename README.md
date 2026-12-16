@@ -56,6 +56,27 @@ let deps = DependencyAnalyzer::new("/path/to/sysroot".into())
     .unwrap();
 ```
 
+### Strict sysroot isolation
+
+Enable `strict_sysroot(true)` when auditing cross-compiled ELF binaries against a staged target filesystem. In strict mode, ELF resolution resolves absolute and relative symlinks against `root` and rejects traversal above `root`. It ignores host `LD_LIBRARY_PATH`, host `/etc/ld.so.conf`, and the host working directory. Call `analyze_with_diagnostics` to inspect rejected candidates such as architecture mismatches or blocked symlinks.
+
+```rust,no_run
+use lddtree::DependencyAnalyzer;
+use std::path::PathBuf;
+
+let report = DependencyAnalyzer::new(PathBuf::from("/path/to/sysroot"))
+    .strict_sysroot(true)
+    .add_library_path(PathBuf::from("/opt/vendor/lib"))
+    .analyze_with_diagnostics("/path/to/sysroot/usr/bin/app")
+    .unwrap();
+
+for (name, lib) in &report.tree.libraries {
+    if !lib.found() {
+        println!("{name}: unresolved ({:?})", report.rejected_candidates.get(name));
+    }
+}
+```
+
 ## Command line utility
 
 There is also a simple CLI utility which can be installed via:

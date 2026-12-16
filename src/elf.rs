@@ -2,11 +2,221 @@ use goblin::{
     Object,
     elf::{
         Elf,
-        header::{EI_OSABI, ELFOSABI_GNU, ELFOSABI_NONE},
+        header::{
+            EI_OSABI, ELFOSABI_GNU, ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM, EM_MIPS, EM_PPC,
+            EM_PPC64, EM_RISCV, EM_S390, EM_X86_64,
+        },
     },
 };
 
 use crate::{BinaryFormat, InspectDylib};
+
+const EM_LOONGARCH: u16 = 258;
+const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+
+pub(crate) fn elf_is_compatible(expected: &Elf<'_>, candidate: &Elf<'_>) -> bool {
+    if expected.is_64 != candidate.is_64 {
+        return false;
+    }
+    if expected.little_endian != candidate.little_endian {
+        return false;
+    }
+    if expected.header.e_machine != candidate.header.e_machine {
+        return false;
+    }
+    let compatible_osabis = &[ELFOSABI_NONE, ELFOSABI_GNU];
+    let osabi1 = expected.header.e_ident[EI_OSABI];
+    let osabi2 = candidate.header.e_ident[EI_OSABI];
+    osabi1 == osabi2 || (compatible_osabis.contains(&osabi1) && compatible_osabis.contains(&osabi2))
+}
+
+pub(crate) fn elf_default_search_dirs(elf: &Elf<'_>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let push_multiarch = |out: &mut Vec<String>, tuple: &str| {
+        out.push(format!("/lib/{tuple}"));
+        out.push(format!("/usr/lib/{tuple}"));
+    };
+    let push_64_defaults = |out: &mut Vec<String>| {
+        out.push("/lib64".to_string());
+        out.push("/usr/lib64".to_string());
+        out.push("/lib".to_string());
+        out.push("/usr/lib".to_string());
+    };
+    let push_32_defaults = |out: &mut Vec<String>| {
+        out.push("/lib".to_string());
+        out.push("/usr/lib".to_string());
+    };
+
+    match elf.header.e_machine {
+        EM_AARCH64 => {
+            let tuple = if elf.little_endian {
+                "aarch64-linux-gnu"
+            } else {
+                "aarch64_be-linux-gnu"
+            };
+            push_multiarch(&mut dirs, tuple);
+            push_64_defaults(&mut dirs);
+        }
+        EM_X86_64 => {
+            if elf.is_64 {
+                push_multiarch(&mut dirs, "x86_64-linux-gnu");
+                push_64_defaults(&mut dirs);
+            } else {
+                push_multiarch(&mut dirs, "x86_64-linux-gnux32");
+                dirs.push("/libx32".to_string());
+                dirs.push("/usr/libx32".to_string());
+                push_32_defaults(&mut dirs);
+            }
+        }
+        EM_386 => {
+            push_multiarch(&mut dirs, "i386-linux-gnu");
+            push_32_defaults(&mut dirs);
+        }
+        EM_ARM => {
+            let is_hard_float = (elf.header.e_flags & EF_ARM_ABI_FLOAT_HARD) != 0
+                || elf
+                    .interpreter
+                    .is_some_and(|interp| interp.contains("armhf"));
+            if is_hard_float {
+                push_multiarch(&mut dirs, "arm-linux-gnueabihf");
+                push_multiarch(&mut dirs, "arm-linux-gnueabi");
+            } else {
+                push_multiarch(&mut dirs, "arm-linux-gnueabi");
+                push_multiarch(&mut dirs, "arm-linux-gnueabihf");
+            }
+            push_32_defaults(&mut dirs);
+        }
+        EM_RISCV => {
+            if elf.is_64 {
+                push_multiarch(&mut dirs, "riscv64-linux-gnu");
+                push_64_defaults(&mut dirs);
+            } else {
+                push_multiarch(&mut dirs, "riscv32-linux-gnu");
+                push_32_defaults(&mut dirs);
+            }
+        }
+        EM_PPC64 => {
+            let tuple = if elf.little_endian {
+                "powerpc64le-linux-gnu"
+            } else {
+                "powerpc64-linux-gnu"
+            };
+            push_multiarch(&mut dirs, tuple);
+            push_64_defaults(&mut dirs);
+        }
+        EM_PPC => {
+            push_multiarch(&mut dirs, "powerpc-linux-gnu");
+            push_32_defaults(&mut dirs);
+        }
+        EM_S390 => {
+            if elf.is_64 {
+                push_multiarch(&mut dirs, "s390x-linux-gnu");
+                push_64_defaults(&mut dirs);
+            } else {
+                push_32_defaults(&mut dirs);
+            }
+        }
+        EM_LOONGARCH => {
+            if elf.is_64 {
+                push_multiarch(&mut dirs, "loongarch64-linux-gnu");
+                push_64_defaults(&mut dirs);
+            } else {
+                push_32_defaults(&mut dirs);
+            }
+        }
+        EM_MIPS => {
+            if elf.is_64 {
+                let tuple = if elf.little_endian {
+                    "mips64el-linux-gnuabi64"
+                } else {
+                    "mips64-linux-gnuabi64"
+                };
+                push_multiarch(&mut dirs, tuple);
+                push_64_defaults(&mut dirs);
+            } else {
+                let tuple = if elf.little_endian {
+                    "mipsel-linux-gnu"
+                } else {
+                    "mips-linux-gnu"
+                };
+                push_multiarch(&mut dirs, tuple);
+                push_32_defaults(&mut dirs);
+            }
+        }
+        _ => {
+            if elf.is_64 {
+                push_64_defaults(&mut dirs);
+            } else {
+                push_32_defaults(&mut dirs);
+            }
+        }
+    }
+
+    dirs
+}
+
+pub(crate) fn elf_musl_arch<'a>(elf: &'a Elf<'a>) -> Option<&'a str> {
+    let interp = elf.interpreter?;
+    let basename = interp.rsplit('/').next()?;
+    basename
+        .strip_prefix("ld-musl-")?
+        .strip_suffix(".so.1")
+        .filter(|arch| !arch.is_empty())
+}
+
+pub(crate) fn expand_elf_search_entry(entry: &str, origin: Option<&str>) -> Option<String> {
+    if entry.is_empty() {
+        return None;
+    }
+
+    let bytes = entry.as_bytes();
+    let mut out = String::with_capacity(entry.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let rest = &entry[i + 1..];
+            if let Some(after_brace) = rest.strip_prefix('{') {
+                let close = after_brace.find('}')?;
+                let token = &after_brace[..close];
+                if token == "ORIGIN" {
+                    out.push_str(origin?);
+                    i += 2 + close + 1;
+                } else {
+                    return None;
+                }
+            } else if let Some(&next) = bytes.get(i + 1)
+                && (next.is_ascii_alphanumeric() || next == b'_')
+            {
+                let mut end = i + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let token = &entry[i + 1..end];
+                if token == "ORIGIN" {
+                    out.push_str(origin?);
+                    i = end;
+                } else {
+                    return None;
+                }
+            } else {
+                out.push('$');
+                i += 1;
+            }
+        } else {
+            let ch = entry[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if out.is_empty() || !out.starts_with('/') {
+        return None;
+    }
+    Some(out)
+}
 
 impl InspectDylib for Elf<'_> {
     fn rpaths(&self) -> &[&str] {
@@ -25,36 +235,9 @@ impl InspectDylib for Elf<'_> {
         self.interpreter
     }
 
-    /// See if two ELFs are compatible
-    ///
-    /// This compares the aspects of the ELF to see if they're compatible:
-    /// bit size, endianness, machine type, and operating system.
     fn compatible(&self, other: &Object) -> bool {
         match other {
-            Object::Elf(other) => {
-                if self.is_64 != other.is_64 {
-                    return false;
-                }
-                if self.little_endian != other.little_endian {
-                    return false;
-                }
-                if self.header.e_machine != other.header.e_machine {
-                    return false;
-                }
-                let compatible_osabis = &[
-                    ELFOSABI_NONE, // ELFOSABI_NONE / ELFOSABI_SYSV
-                    ELFOSABI_GNU,  // ELFOSABI_GNU / ELFOSABI_LINUX
-                ];
-                let osabi1 = self.header.e_ident[EI_OSABI];
-                let osabi2 = other.header.e_ident[EI_OSABI];
-                if osabi1 != osabi2
-                    && !compatible_osabis.contains(&osabi1)
-                    && !compatible_osabis.contains(&osabi2)
-                {
-                    return false;
-                }
-                true
-            }
+            Object::Elf(other) => elf_is_compatible(self, other),
             _ => false,
         }
     }

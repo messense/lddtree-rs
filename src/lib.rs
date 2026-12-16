@@ -4,12 +4,13 @@
 //!
 //! This does not work like `ldd` in that we do not execute/load code (only read
 //! files on disk).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
 use goblin::Object;
+use goblin::elf::{Elf, header::EI_OSABI};
 use goblin::mach::Mach;
 use memmap2::Mmap;
 
@@ -18,9 +19,11 @@ mod errors;
 pub mod ld_so_conf;
 mod macho;
 mod pe;
+mod sysroot;
 
 pub use errors::Error;
 use ld_so_conf::parse_ld_so_conf;
+use sysroot::{Sysroot, join_target_path, target_parent};
 
 /// A library dependency
 #[derive(Debug, Clone)]
@@ -57,6 +60,57 @@ pub struct DependencyTree {
     pub rpath: Vec<String>,
 }
 
+/// Result of analyzing a binary with diagnostic information.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AnalysisReport {
+    /// The resolved dependency tree.
+    pub tree: DependencyTree,
+    /// Candidate paths that were inspected and rejected for a library or interpreter name.
+    pub rejected_candidates: HashMap<String, Vec<RejectedCandidate>>,
+}
+
+/// A candidate file or path rejected while resolving a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RejectedCandidate {
+    /// Host path of the rejected candidate when a file inside the sysroot was reached.
+    pub path: Option<PathBuf>,
+    /// Target-relative POSIX path inside the sysroot, if applicable.
+    pub target_path: Option<String>,
+    /// Reason this candidate was rejected.
+    pub reason: RejectionReason,
+}
+
+/// Reason a candidate dependency was rejected during resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RejectionReason {
+    /// Candidate is an ELF object incompatible with the root binary.
+    IncompatibleElf {
+        /// Expected ELF `e_machine` from the root binary.
+        expected_machine: u16,
+        /// Candidate ELF `e_machine`.
+        found_machine: u16,
+        /// Expected 64-bit class from the root binary.
+        expected_is_64: bool,
+        /// Candidate 64-bit class.
+        found_is_64: bool,
+        /// Expected little-endian byte order from the root binary.
+        expected_little_endian: bool,
+        /// Candidate little-endian byte order.
+        found_little_endian: bool,
+        /// Expected `EI_OSABI` from the root binary.
+        expected_osabi: u8,
+        /// Candidate `EI_OSABI`.
+        found_osabi: u8,
+    },
+    /// Candidate file could not be parsed as a valid ELF object.
+    InvalidElf,
+    /// Candidate path could not be resolved safely inside the sysroot.
+    PathResolution(String),
+}
+
 /// The binary format being analyzed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BinaryFormat {
@@ -85,6 +139,7 @@ pub struct DependencyAnalyzer {
     conf_ld_paths: Vec<String>,
     additional_ld_paths: Vec<PathBuf>,
     root: PathBuf,
+    strict_sysroot: bool,
     /// Path to the main executable being analyzed (used for @executable_path on macOS)
     executable_path: Option<PathBuf>,
 }
@@ -106,14 +161,104 @@ impl DependencyAnalyzer {
             conf_ld_paths: Vec::new(),
             additional_ld_paths: Vec::new(),
             root,
+            strict_sysroot: false,
             executable_path: None,
         }
     }
 
+    /// Enable strict sysroot isolation for ELF dependency resolution.
+    ///
+    /// When enabled, ELF resolution stays inside the configured `root` directory:
+    ///
+    /// - Never reads host `LD_LIBRARY_PATH`, host `/etc/ld.so.conf`, host musl
+    ///   configuration, or the host current working directory.
+    /// - Resolves every path component and symlink inside `root`, interpreting
+    ///   absolute symlinks relative to `root` and rejecting traversal (`..`) that
+    ///   escapes `root` or symlink chains deeper than 40 hops.
+    /// - Ignores empty search entries, relative search paths, relative `DT_NEEDED`
+    ///   paths, and unsupported dynamic string tokens (`$LIB`, `${PLATFORM}`).
+    /// - Applies ELF `DT_RPATH` inheritance and `DT_RUNPATH` direct-only precedence
+    ///   (`DT_RUNPATH` causes `DT_RPATH` on the same object to be ignored).
+    /// - Treats `add_library_path` and `library_paths` entries as target paths
+    ///   inside `root` (stripping a leading `root` prefix automatically so paths
+    ///   are not double-prefixed, and never reading outside `root`).
+    /// - Allows the explicitly supplied input binary to reside outside `root`
+    ///   without expanding `$ORIGIN` against its host directory.
+    ///
+    /// Only affects ELF analysis; Mach-O and PE behavior is unchanged.
+    ///
+    /// # Example
+    ///
+    /// Auditing a cross-compiled ELF binary against a staged sysroot (as a
+    /// downstream tool such as `cargo-portable` would):
+    ///
+    /// ```rust,no_run
+    /// use std::collections::{HashSet, VecDeque};
+    /// use std::path::PathBuf;
+    /// use lddtree::{DependencyAnalyzer, RejectionReason};
+    ///
+    /// let sysroot = PathBuf::from("/path/to/aarch64-sysroot");
+    /// let binary = sysroot.join("usr/bin/my-app");
+    ///
+    /// let report = DependencyAnalyzer::new(sysroot.clone())
+    ///     .strict_sysroot(true)
+    ///     .analyze_with_diagnostics(&binary)
+    ///     .unwrap();
+    ///
+    /// // Reconstruct shortest dependency chains in breadth-first order.
+    /// let mut visited = HashSet::new();
+    /// let mut queue: VecDeque<Vec<String>> = report
+    ///     .tree
+    ///     .needed
+    ///     .iter()
+    ///     .filter(|name| visited.insert((*name).clone()))
+    ///     .map(|name| vec![binary.display().to_string(), name.clone()])
+    ///     .collect();
+    ///
+    /// while let Some(chain) = queue.pop_front() {
+    ///     let name = chain.last().unwrap();
+    ///     let lib = &report.tree.libraries[name];
+    ///     if let Some(host_path) = &lib.realpath {
+    ///         println!("{} => {}", chain.join(" -> "), host_path.display());
+    ///         for child in &lib.needed {
+    ///             if visited.insert(child.clone()) {
+    ///                 let mut next = chain.clone();
+    ///                 next.push(child.clone());
+    ///                 queue.push_back(next);
+    ///             }
+    ///         }
+    ///     } else if let Some(rejected) = report.rejected_candidates.get(name) {
+    ///         for candidate in rejected {
+    ///             match &candidate.reason {
+    ///                 RejectionReason::IncompatibleElf {
+    ///                     expected_machine,
+    ///                     found_machine,
+    ///                     ..
+    ///                 } => {
+    ///                     eprintln!(
+    ///                         "{}: incompatible ELF machine {found_machine} (expected {expected_machine}) at {:?}",
+    ///                         chain.join(" -> "),
+    ///                         candidate.path
+    ///                     );
+    ///                 }
+    ///                 other => eprintln!("{}: rejected ({other:?})", chain.join(" -> ")),
+    ///             }
+    ///         }
+    ///     } else {
+    ///         eprintln!("{}: not found in sysroot", chain.join(" -> "));
+    ///     }
+    /// }
+    /// ```
+    pub fn strict_sysroot(mut self, strict: bool) -> Self {
+        self.strict_sysroot = strict;
+        self
+    }
+
     /// Add additional library path
     ///
-    /// Additional library paths are treated as absolute paths,
-    /// not relative to `root`
+    /// In default mode, additional library paths are treated as absolute paths,
+    /// not relative to `root`. In [`strict_sysroot`](Self::strict_sysroot) mode,
+    /// they are normalized to target paths inside `root`.
     pub fn add_library_path(mut self, path: PathBuf) -> Self {
         self.additional_ld_paths.push(path);
         self
@@ -121,8 +266,9 @@ impl DependencyAnalyzer {
 
     /// Set additional library paths
     ///
-    /// Additional library paths are treated as absolute paths,
-    /// not relative to `root`
+    /// In default mode, additional library paths are treated as absolute paths,
+    /// not relative to `root`. In [`strict_sysroot`](Self::strict_sysroot) mode,
+    /// they are normalized to target paths inside `root`.
     pub fn library_paths(mut self, paths: Vec<PathBuf>) -> Self {
         self.additional_ld_paths = paths;
         self
@@ -159,8 +305,54 @@ impl DependencyAnalyzer {
     }
 
     /// Analyze the given binary.
-    pub fn analyze(mut self, path: impl AsRef<Path>) -> Result<DependencyTree, Error> {
+    pub fn analyze(self, path: impl AsRef<Path>) -> Result<DependencyTree, Error> {
+        self.analyze_with_diagnostics(path)
+            .map(|report| report.tree)
+    }
+
+    /// Analyze the given binary and return both the dependency tree and diagnostics
+    /// about any rejected candidate files or paths.
+    pub fn analyze_with_diagnostics(
+        mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<AnalysisReport, Error> {
         let path = path.as_ref();
+        if self.strict_sysroot {
+            let sysroot = Sysroot::new(&self.root)?;
+            let (open_path, input_target_path) = sysroot.resolve_input(path)?;
+            self.executable_path = Some(open_path.clone());
+
+            let file = fs::File::open(&open_path)?;
+            // SAFETY: The file is memory-mapped read-only and we only perform read operations
+            // on the mapped bytes. We do not prevent other processes from modifying the file
+            // concurrently; such external modification is accepted as a risk for this tool.
+            let bytes = unsafe { Mmap::map(&file)? };
+            return match Object::parse(&bytes)? {
+                Object::Elf(elf) => self.analyze_elf_strict(
+                    &sysroot,
+                    &open_path,
+                    input_target_path.as_deref(),
+                    &elf,
+                ),
+                Object::Mach(mach) => {
+                    let tree = self.analyze_macho(&open_path, mach)?;
+                    Ok(AnalysisReport {
+                        tree,
+                        rejected_candidates: HashMap::new(),
+                    })
+                }
+                Object::PE(pe) => {
+                    self.load_pe_paths(&open_path)?;
+                    let tree = self.analyze_dylib(&open_path, pe)?;
+                    Ok(AnalysisReport {
+                        tree,
+                        rejected_candidates: HashMap::new(),
+                    })
+                }
+                _ => Err(Error::UnsupportedBinary),
+            };
+        }
+
         self.executable_path = Some(path.to_path_buf());
 
         let file = fs::File::open(path)?;
@@ -168,64 +360,381 @@ impl DependencyAnalyzer {
         // on the mapped bytes. We do not prevent other processes from modifying the file
         // concurrently; such external modification is accepted as a risk for this tool.
         let bytes = unsafe { Mmap::map(&file)? };
-        let dep_tree = match Object::parse(&bytes)? {
+        let tree = match Object::parse(&bytes)? {
             Object::Elf(elf) => {
                 self.load_elf_paths(path)?;
                 self.analyze_dylib(path, elf)?
             }
-            Object::Mach(mach) => {
-                self.load_macho_paths(path)?;
-                match mach {
-                    Mach::Fat(fat) => {
-                        // Fat/universal binaries contain multiple architecture slices
-                        // (e.g., x86_64 + arm64). We select the best matching architecture:
-                        // prefer the native arch of the host, otherwise take the first one.
-                        let mut best = None;
-                        for arch in fat.into_iter() {
-                            if let Ok(goblin::mach::SingleArch::MachO(macho)) = arch {
-                                let is_native = {
-                                    #[cfg(target_arch = "x86_64")]
-                                    {
-                                        macho.header.cputype
-                                            == goblin::mach::cputype::CPU_TYPE_X86_64
-                                    }
-                                    #[cfg(target_arch = "aarch64")]
-                                    {
-                                        macho.header.cputype
-                                            == goblin::mach::cputype::CPU_TYPE_ARM64
-                                    }
-                                    #[cfg(not(any(
-                                        target_arch = "x86_64",
-                                        target_arch = "aarch64"
-                                    )))]
-                                    {
-                                        false
-                                    }
-                                };
-                                if is_native {
-                                    best = Some(macho);
-                                    break;
-                                }
-                                if best.is_none() {
-                                    best = Some(macho);
-                                }
-                            }
-                        }
-                        match best {
-                            Some(macho) => self.analyze_dylib(path, macho)?,
-                            None => return Err(Error::UnsupportedBinary),
-                        }
-                    }
-                    Mach::Binary(macho) => self.analyze_dylib(path, macho)?,
-                }
-            }
+            Object::Mach(mach) => self.analyze_macho(path, mach)?,
             Object::PE(pe) => {
                 self.load_pe_paths(path)?;
                 self.analyze_dylib(path, pe)?
             }
             _ => return Err(Error::UnsupportedBinary),
         };
-        Ok(dep_tree)
+        Ok(AnalysisReport {
+            tree,
+            rejected_candidates: HashMap::new(),
+        })
+    }
+
+    fn analyze_macho(&mut self, path: &Path, mach: Mach<'_>) -> Result<DependencyTree, Error> {
+        self.load_macho_paths(path)?;
+        match mach {
+            Mach::Fat(fat) => {
+                let mut best = None;
+                for arch in fat.into_iter() {
+                    if let Ok(goblin::mach::SingleArch::MachO(macho)) = arch {
+                        let is_native = {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                macho.header.cputype == goblin::mach::cputype::CPU_TYPE_X86_64
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                macho.header.cputype == goblin::mach::cputype::CPU_TYPE_ARM64
+                            }
+                            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                            {
+                                false
+                            }
+                        };
+                        if is_native {
+                            best = Some(macho);
+                            break;
+                        }
+                        if best.is_none() {
+                            best = Some(macho);
+                        }
+                    }
+                }
+                match best {
+                    Some(macho) => self.analyze_dylib(path, macho),
+                    None => Err(Error::UnsupportedBinary),
+                }
+            }
+            Mach::Binary(macho) => self.analyze_dylib(path, macho),
+        }
+    }
+
+    fn analyze_elf_strict(
+        &self,
+        sysroot: &Sysroot,
+        open_path: &Path,
+        input_target_path: Option<&str>,
+        root_elf: &Elf<'_>,
+    ) -> Result<AnalysisReport, Error> {
+        let mut conf_and_default_dirs = Vec::new();
+        if let Some(arch) = elf::elf_musl_arch(root_elf) {
+            let path_file = format!("/etc/ld-musl-{arch}.path");
+            let configured = ld_so_conf::parse_musl_ld_path_in_sysroot(sysroot, &path_file)
+                .filter(|dirs| !dirs.is_empty());
+            let dirs = configured.unwrap_or_else(|| {
+                vec![
+                    "/lib".to_string(),
+                    "/usr/local/lib".to_string(),
+                    "/usr/lib".to_string(),
+                ]
+            });
+            push_unique(&mut conf_and_default_dirs, dirs);
+        } else {
+            push_unique(
+                &mut conf_and_default_dirs,
+                ld_so_conf::parse_ld_so_conf_in_sysroot(sysroot, "/etc/ld.so.conf"),
+            );
+            push_unique(
+                &mut conf_and_default_dirs,
+                elf::elf_default_search_dirs(root_elf),
+            );
+        }
+
+        let mut additional_dirs = Vec::new();
+        for path in &self.additional_ld_paths {
+            if let Some(target_dir) = sysroot.normalize_additional_path(path) {
+                push_unique(&mut additional_dirs, [target_dir]);
+            }
+        }
+
+        let root_origin = input_target_path.and_then(target_parent);
+        let root_ctx = compute_elf_search_context(
+            &root_elf.rpaths,
+            &root_elf.runpaths,
+            root_origin.as_deref(),
+            &[],
+        );
+
+        let needed: Vec<String> = root_elf.libraries.iter().map(ToString::to_string).collect();
+        let mut libraries: HashMap<String, Library> = HashMap::new();
+        let mut rejected_candidates: HashMap<String, Vec<RejectedCandidate>> = HashMap::new();
+
+        let mut expanded_realpaths: HashSet<PathBuf> = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(open_path) {
+            expanded_realpaths.insert(canon);
+        }
+        expanded_realpaths.insert(open_path.to_path_buf());
+
+        struct QueueItem {
+            lib_name: String,
+            declaring_origin: Option<String>,
+            direct_search: Vec<String>,
+            inherited_rpaths: Vec<String>,
+        }
+
+        let mut queue: VecDeque<QueueItem> = needed
+            .iter()
+            .map(|dep| QueueItem {
+                lib_name: dep.clone(),
+                declaring_origin: root_origin.clone(),
+                direct_search: root_ctx.direct_search.clone(),
+                inherited_rpaths: root_ctx.next_inherited.clone(),
+            })
+            .collect();
+
+        while let Some(item) = queue.pop_front() {
+            if libraries.contains_key(&item.lib_name) {
+                continue;
+            }
+
+            let mut rejected = Vec::new();
+            let candidate_targets: Vec<String> = if item.lib_name.contains('/') {
+                match elf::expand_elf_search_entry(&item.lib_name, item.declaring_origin.as_deref())
+                {
+                    Some(target_path) => vec![target_path],
+                    None => {
+                        rejected.push(RejectedCandidate {
+                            path: None,
+                            target_path: None,
+                            reason: RejectionReason::PathResolution(format!(
+                                "cannot resolve target path for dependency: {}",
+                                item.lib_name
+                            )),
+                        });
+                        Vec::new()
+                    }
+                }
+            } else if !is_valid_library_soname(&item.lib_name) {
+                rejected.push(RejectedCandidate {
+                    path: None,
+                    target_path: None,
+                    reason: RejectionReason::PathResolution(format!(
+                        "invalid library name: {}",
+                        item.lib_name
+                    )),
+                });
+                Vec::new()
+            } else {
+                let mut targets = Vec::new();
+                for dir in item
+                    .direct_search
+                    .iter()
+                    .chain(conf_and_default_dirs.iter())
+                    .chain(additional_dirs.iter())
+                {
+                    push_unique(&mut targets, [join_target_path(dir, &item.lib_name)]);
+                }
+                targets
+            };
+
+            let mut resolved_entry = None;
+            for candidate_target in candidate_targets {
+                match sysroot.resolve_file(&candidate_target) {
+                    Ok(None) => continue,
+                    Err(err) => {
+                        rejected.push(RejectedCandidate {
+                            path: None,
+                            target_path: Some(candidate_target),
+                            reason: RejectionReason::PathResolution(err.to_string()),
+                        });
+                    }
+                    Ok(Some(resolved)) => {
+                        match inspect_elf_candidate(root_elf, &resolved.host_path) {
+                            Ok(cand_info) => {
+                                resolved_entry = Some((candidate_target, resolved, cand_info));
+                                break;
+                            }
+                            Err(reason) => {
+                                rejected.push(RejectedCandidate {
+                                    path: Some(resolved.host_path),
+                                    target_path: Some(resolved.target_path),
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !rejected.is_empty() {
+                rejected_candidates.insert(item.lib_name.clone(), rejected);
+            }
+
+            if let Some((candidate_target, resolved, cand_info)) = resolved_entry {
+                let child_origin = target_parent(&resolved.target_path);
+                let rpath_refs: Vec<&str> = cand_info.rpaths.iter().map(String::as_str).collect();
+                let runpath_refs: Vec<&str> =
+                    cand_info.runpaths.iter().map(String::as_str).collect();
+                let child_ctx = compute_elf_search_context(
+                    &rpath_refs,
+                    &runpath_refs,
+                    child_origin.as_deref(),
+                    &item.inherited_rpaths,
+                );
+
+                let child_needed = cand_info.needed;
+                let host_realpath = resolved.host_path;
+                let library = Library {
+                    name: item.lib_name.clone(),
+                    path: sysroot.candidate_host_path(&candidate_target),
+                    realpath: Some(host_realpath.clone()),
+                    needed: child_needed.clone(),
+                    rpath: child_ctx.reported_rpath,
+                };
+                libraries.insert(item.lib_name, library);
+
+                if expanded_realpaths.insert(host_realpath) {
+                    for dep in child_needed {
+                        if !libraries.contains_key(&dep) {
+                            queue.push_back(QueueItem {
+                                lib_name: dep,
+                                declaring_origin: child_origin.clone(),
+                                direct_search: child_ctx.direct_search.clone(),
+                                inherited_rpaths: child_ctx.next_inherited.clone(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let fallback_path = rejected_candidates
+                    .get(&item.lib_name)
+                    .and_then(|list| list.iter().find_map(|cand| cand.path.clone()))
+                    .unwrap_or_else(|| PathBuf::from(&item.lib_name));
+                libraries.insert(
+                    item.lib_name.clone(),
+                    Library {
+                        name: item.lib_name,
+                        path: fallback_path,
+                        realpath: None,
+                        needed: Vec::new(),
+                        rpath: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        let interpreter = root_elf.interpreter.map(ToString::to_string);
+        if let Some(ref interp) = interpreter {
+            let interp_name = interp
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(interp.as_str());
+            if !libraries.contains_key(interp) && !libraries.contains_key(interp_name) {
+                if !interp.starts_with('/') {
+                    rejected_candidates.insert(
+                        interp_name.to_string(),
+                        vec![RejectedCandidate {
+                            path: None,
+                            target_path: None,
+                            reason: RejectionReason::PathResolution(format!(
+                                "interpreter path must be absolute: {interp}"
+                            )),
+                        }],
+                    );
+                    libraries.insert(
+                        interp_name.to_string(),
+                        Library {
+                            name: interp_name.to_string(),
+                            path: PathBuf::from(interp),
+                            realpath: None,
+                            needed: Vec::new(),
+                            rpath: Vec::new(),
+                        },
+                    );
+                } else {
+                    match sysroot.resolve_file(interp) {
+                        Ok(Some(resolved)) => {
+                            match inspect_elf_candidate(root_elf, &resolved.host_path) {
+                                Ok(_) => {
+                                    libraries.insert(
+                                        interp_name.to_string(),
+                                        Library {
+                                            name: interp_name.to_string(),
+                                            path: sysroot.candidate_host_path(interp),
+                                            realpath: Some(resolved.host_path),
+                                            needed: Vec::new(),
+                                            rpath: Vec::new(),
+                                        },
+                                    );
+                                }
+                                Err(reason) => {
+                                    let host_path = resolved.host_path;
+                                    rejected_candidates.insert(
+                                        interp_name.to_string(),
+                                        vec![RejectedCandidate {
+                                            path: Some(host_path.clone()),
+                                            target_path: Some(resolved.target_path),
+                                            reason,
+                                        }],
+                                    );
+                                    libraries.insert(
+                                        interp_name.to_string(),
+                                        Library {
+                                            name: interp_name.to_string(),
+                                            path: host_path,
+                                            realpath: None,
+                                            needed: Vec::new(),
+                                            rpath: Vec::new(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            libraries.insert(
+                                interp_name.to_string(),
+                                Library {
+                                    name: interp_name.to_string(),
+                                    path: sysroot.candidate_host_path(interp),
+                                    realpath: None,
+                                    needed: Vec::new(),
+                                    rpath: Vec::new(),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            rejected_candidates.insert(
+                                interp_name.to_string(),
+                                vec![RejectedCandidate {
+                                    path: None,
+                                    target_path: Some(interp.clone()),
+                                    reason: RejectionReason::PathResolution(err.to_string()),
+                                }],
+                            );
+                            libraries.insert(
+                                interp_name.to_string(),
+                                Library {
+                                    name: interp_name.to_string(),
+                                    path: PathBuf::from(interp),
+                                    realpath: None,
+                                    needed: Vec::new(),
+                                    rpath: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(AnalysisReport {
+            tree: DependencyTree {
+                interpreter,
+                needed,
+                libraries,
+                rpath: root_ctx.reported_rpath,
+            },
+            rejected_candidates,
+        })
     }
 
     fn analyze_dylib(
@@ -919,6 +1428,119 @@ fn find_file_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+struct ElfSearchContext {
+    direct_search: Vec<String>,
+    next_inherited: Vec<String>,
+    reported_rpath: Vec<String>,
+}
+
+fn compute_elf_search_context(
+    elf_rpaths: &[&str],
+    elf_runpaths: &[&str],
+    origin: Option<&str>,
+    inherited_rpaths: &[String],
+) -> ElfSearchContext {
+    let expand_entries = |raw: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in raw {
+            for part in entry.split(':') {
+                if let Some(expanded) = elf::expand_elf_search_entry(part, origin) {
+                    push_unique(&mut out, [expanded]);
+                }
+            }
+        }
+        out
+    };
+
+    if !elf_runpaths.is_empty() {
+        let own_runpaths = expand_entries(elf_runpaths);
+        let mut direct_search = Vec::new();
+        push_unique(&mut direct_search, inherited_rpaths.iter().cloned());
+        push_unique(&mut direct_search, own_runpaths.iter().cloned());
+        ElfSearchContext {
+            direct_search,
+            next_inherited: inherited_rpaths.to_vec(),
+            reported_rpath: own_runpaths,
+        }
+    } else {
+        let own_rpaths = expand_entries(elf_rpaths);
+        let mut direct_search = Vec::new();
+        push_unique(&mut direct_search, own_rpaths.iter().cloned());
+        push_unique(&mut direct_search, inherited_rpaths.iter().cloned());
+        let next_inherited = direct_search.clone();
+        ElfSearchContext {
+            direct_search,
+            next_inherited,
+            reported_rpath: own_rpaths,
+        }
+    }
+}
+
+struct StrictElfCandidateInfo {
+    rpaths: Vec<String>,
+    runpaths: Vec<String>,
+    needed: Vec<String>,
+}
+
+fn inspect_elf_candidate(
+    root_elf: &Elf<'_>,
+    host_path: &Path,
+) -> Result<StrictElfCandidateInfo, RejectionReason> {
+    let file = fs::File::open(host_path)
+        .map_err(|err| RejectionReason::PathResolution(err.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| RejectionReason::PathResolution(err.to_string()))?;
+    if meta.len() == 0 {
+        return Err(RejectionReason::InvalidElf);
+    }
+    // SAFETY: The file is memory-mapped read-only and we only perform read operations
+    // on the mapped bytes.
+    let bytes = unsafe { Mmap::map(&file) }.map_err(|_| RejectionReason::InvalidElf)?;
+    let obj = Object::parse(&bytes).map_err(|_| RejectionReason::InvalidElf)?;
+    match obj {
+        Object::Elf(cand_elf) => {
+            if elf::elf_is_compatible(root_elf, &cand_elf) {
+                Ok(StrictElfCandidateInfo {
+                    rpaths: cand_elf.rpaths.iter().map(ToString::to_string).collect(),
+                    runpaths: cand_elf.runpaths.iter().map(ToString::to_string).collect(),
+                    needed: cand_elf.libraries.iter().map(ToString::to_string).collect(),
+                })
+            } else {
+                Err(RejectionReason::IncompatibleElf {
+                    expected_machine: root_elf.header.e_machine,
+                    found_machine: cand_elf.header.e_machine,
+                    expected_is_64: root_elf.is_64,
+                    found_is_64: cand_elf.is_64,
+                    expected_little_endian: root_elf.little_endian,
+                    found_little_endian: cand_elf.little_endian,
+                    expected_osabi: root_elf.header.e_ident[EI_OSABI],
+                    found_osabi: cand_elf.header.e_ident[EI_OSABI],
+                })
+            }
+        }
+        _ => Err(RejectionReason::InvalidElf),
+    }
+}
+
+fn push_unique(dest: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        if !dest.contains(&item) {
+            dest.push(item);
+        }
+    }
+}
+
+fn is_valid_library_soname(name: &str) -> bool {
+    let basic = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('\0')
+        && !name.contains('/')
+        && !name.contains('\\');
+    basic && (!cfg!(windows) || !name.contains(':'))
 }
 
 /// Find musl libc path
