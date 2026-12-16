@@ -9,11 +9,14 @@ use goblin::elf::{
     dynamic::{DT_NEEDED, DT_NULL, DT_RPATH, DT_RUNPATH, DT_STRSZ, DT_STRTAB},
     header::{
         ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_FREEBSD, ELFOSABI_GNU,
-        ELFOSABI_NONE, EM_386, EM_AARCH64, EM_X86_64, ET_DYN, EV_CURRENT,
+        ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM, EM_X86_64, ET_DYN, EV_CURRENT,
     },
     program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD},
 };
-use lddtree::{DependencyAnalyzer, DependencyTree, Error, RejectionReason};
+use lddtree::{DependencyAnalyzer, DependencyEdge, DependencyTree, Error, RejectionReason};
+
+const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x200;
+const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -81,6 +84,15 @@ impl ElfFixture {
         Self {
             is_64: false,
             machine: EM_386,
+            ..Self::aarch64()
+        }
+    }
+
+    fn arm(flags: u32) -> Self {
+        Self {
+            is_64: false,
+            machine: EM_ARM,
+            flags,
             ..Self::aarch64()
         }
     }
@@ -1212,5 +1224,457 @@ fn test_invalid_sysroot_returns_io_error() {
             .strict_sysroot(true)
             .analyze(&app),
         Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn test_runpath_overrides_inherited_rpath_while_preserving_inheritance() {
+    let tmp = TempDir::new("runpath_vs_inherited_rpath");
+    let sysroot = tmp.path().join("sysroot");
+
+    let one_a = sysroot.join("one/a.so");
+    let one_b = sysroot.join("one/b.so");
+    let one_c = sysroot.join("one/c.so");
+    let one_d = sysroot.join("one/d.so");
+    let two_b = sysroot.join("two/b.so");
+
+    ElfFixture::aarch64().write_to(&one_b);
+    ElfFixture::aarch64().write_to(&one_c);
+    ElfFixture::aarch64().write_to(&one_d);
+    ElfFixture::aarch64().needed(&["c.so"]).write_to(&two_b);
+    ElfFixture::aarch64()
+        .runpaths(&["/two"])
+        .needed(&["b.so", "d.so"])
+        .write_to(&one_a);
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .rpaths(&["/one"])
+        .needed(&["a.so"])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(
+        report.tree.libraries["a.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&one_a).unwrap().as_path())
+    );
+    assert_eq!(
+        report.tree.libraries["b.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&two_b).unwrap().as_path())
+    );
+    assert!(!report.tree.libraries["d.so"].found());
+    assert_eq!(
+        report.tree.libraries["c.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&one_c).unwrap().as_path())
+    );
+}
+
+#[test]
+fn test_origin_dt_needed_from_distinct_parents_and_edges() {
+    let tmp = TempDir::new("origin_dt_needed");
+    let sysroot = tmp.path().join("sysroot");
+
+    let one_a = sysroot.join("one/a.so");
+    let two_b = sysroot.join("two/b.so");
+    let one_local = sysroot.join("one/local.so");
+    let two_local = sysroot.join("two/local.so");
+    let libx = sysroot.join("usr/lib/libX.so");
+    let liby = sysroot.join("usr/lib/libY.so");
+
+    ElfFixture::aarch64().write_to(&libx);
+    ElfFixture::aarch64().write_to(&liby);
+    ElfFixture::aarch64()
+        .needed(&["libX.so"])
+        .write_to(&one_local);
+    ElfFixture::aarch64()
+        .needed(&["$ORIGIN/local.so"])
+        .write_to(&one_a);
+    ElfFixture::aarch64()
+        .needed(&["$ORIGIN/local.so"])
+        .write_to(&two_b);
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .needed(&["/one/a.so", "/two/b.so"])
+        .write_to(&app);
+
+    let tree_only = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze(&app)
+        .unwrap();
+    assert!(tree_only.libraries["/one/local.so"].found());
+    assert!(!tree_only.libraries["/two/local.so"].found());
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(
+        report.tree.libraries["/one/local.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&one_local).unwrap().as_path())
+    );
+    assert!(!report.tree.libraries["/two/local.so"].found());
+    assert!(report.tree.libraries["libX.so"].found());
+    assert_eq!(
+        report.tree.libraries["/one/a.so"].needed,
+        vec!["/one/local.so"]
+    );
+    assert_eq!(
+        report.tree.libraries["/two/b.so"].needed,
+        vec!["/two/local.so"]
+    );
+    for dep in &report.tree.needed {
+        assert!(report.tree.libraries.contains_key(dep));
+    }
+    for lib in report.tree.libraries.values() {
+        for dep in &lib.needed {
+            assert!(report.tree.libraries.contains_key(dep));
+        }
+    }
+
+    let has_edge = |edges: &[DependencyEdge],
+                    from: Option<&str>,
+                    needed: &str,
+                    library_key: &str| {
+        edges.iter().any(|edge| {
+            edge.from.as_deref() == from && edge.needed == needed && edge.library_key == library_key
+        })
+    };
+
+    assert!(has_edge(&report.edges, None, "/one/a.so", "/one/a.so"));
+    assert!(has_edge(&report.edges, None, "/two/b.so", "/two/b.so"));
+    assert!(has_edge(
+        &report.edges,
+        Some("/one/a.so"),
+        "$ORIGIN/local.so",
+        "/one/local.so"
+    ));
+    assert!(has_edge(
+        &report.edges,
+        Some("/two/b.so"),
+        "$ORIGIN/local.so",
+        "/two/local.so"
+    ));
+
+    ElfFixture::aarch64()
+        .needed(&["libY.so"])
+        .write_to(&two_local);
+
+    let both_report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    assert_eq!(
+        both_report.tree.libraries["/one/local.so"]
+            .realpath
+            .as_deref(),
+        Some(fs::canonicalize(&one_local).unwrap().as_path())
+    );
+    assert_eq!(
+        both_report.tree.libraries["/two/local.so"]
+            .realpath
+            .as_deref(),
+        Some(fs::canonicalize(&two_local).unwrap().as_path())
+    );
+    assert_eq!(
+        both_report.tree.libraries["libX.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libx).unwrap().as_path())
+    );
+    assert_eq!(
+        both_report.tree.libraries["libY.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&liby).unwrap().as_path())
+    );
+    assert!(has_edge(
+        &both_report.edges,
+        Some("/one/local.so"),
+        "libX.so",
+        "libX.so"
+    ));
+    assert!(has_edge(
+        &both_report.edges,
+        Some("/two/local.so"),
+        "libY.so",
+        "libY.so"
+    ));
+
+    #[cfg(unix)]
+    {
+        symlink_path("/one/a.so", &sysroot.join("one/alias_a.so"));
+        let alias_app = sysroot.join("usr/bin/alias_app");
+        ElfFixture::aarch64()
+            .runpaths(&["/one"])
+            .needed(&["/one/a.so", "alias_a.so"])
+            .write_to(&alias_app);
+        let alias_report = DependencyAnalyzer::new(sysroot.clone())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&alias_app)
+            .unwrap();
+        assert_eq!(
+            alias_report.tree.libraries["alias_a.so"].needed,
+            vec!["/one/local.so"]
+        );
+        assert!(has_edge(
+            &alias_report.edges,
+            Some("alias_a.so"),
+            "$ORIGIN/local.so",
+            "/one/local.so"
+        ));
+        for lib in alias_report.tree.libraries.values() {
+            for dep in &lib.needed {
+                assert!(alias_report.tree.libraries.contains_key(dep));
+            }
+        }
+
+        let shared_real = sysroot.join("real/shared.so");
+        let dir_a_local = sysroot.join("dir_a/local.so");
+        ElfFixture::aarch64()
+            .needed(&["$ORIGIN/local.so"])
+            .write_to(&shared_real);
+        ElfFixture::aarch64().write_to(&dir_a_local);
+        symlink_path("/real/shared.so", &sysroot.join("dir_a/shared.so"));
+        symlink_path("/real/shared.so", &sysroot.join("dir_b/shared.so"));
+        let shared_app = sysroot.join("usr/bin/shared_app");
+        ElfFixture::aarch64()
+            .needed(&["/dir_a/shared.so", "/dir_b/shared.so"])
+            .write_to(&shared_app);
+        let shared_report = DependencyAnalyzer::new(sysroot)
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&shared_app)
+            .unwrap();
+        assert_eq!(
+            shared_report.tree.libraries["/dir_a/shared.so"].needed,
+            vec!["/dir_a/local.so"]
+        );
+        assert_eq!(
+            shared_report.tree.libraries["/dir_b/shared.so"].needed,
+            vec!["/dir_b/local.so"]
+        );
+        assert!(shared_report.tree.libraries["/dir_a/local.so"].found());
+        assert!(!shared_report.tree.libraries["/dir_b/local.so"].found());
+        assert!(has_edge(
+            &shared_report.edges,
+            Some("/dir_b/shared.so"),
+            "$ORIGIN/local.so",
+            "/dir_b/local.so"
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlinked_shared_library_uses_load_path_for_origin() {
+    let tmp = TempDir::new("symlink_shlib_origin");
+    let sysroot = tmp.path().join("sysroot");
+
+    let two_a = sysroot.join("two/a.so");
+    let one_b = sysroot.join("one/b.so");
+    ElfFixture::aarch64()
+        .runpaths(&["$ORIGIN"])
+        .needed(&["b.so"])
+        .write_to(&two_a);
+    ElfFixture::aarch64().write_to(&one_b);
+    symlink_path("/two/a.so", &sysroot.join("one/a.so"));
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .runpaths(&["/one"])
+        .needed(&["a.so"])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    assert_eq!(
+        report.tree.libraries["a.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&two_a).unwrap().as_path())
+    );
+    assert_eq!(report.tree.libraries["a.so"].rpath, vec!["/one"]);
+    assert_eq!(
+        report.tree.libraries["b.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&one_b).unwrap().as_path())
+    );
+
+    let two_b = sysroot.join("two/b.so");
+    ElfFixture::aarch64().write_to(&two_b);
+
+    let report_with_both = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    assert_eq!(
+        report_with_both.tree.libraries["b.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&one_b).unwrap().as_path())
+    );
+}
+
+#[test]
+fn test_use_ld_so_conf_false_skips_target_loader_configs() {
+    let tmp = TempDir::new("use_ld_so_conf");
+    let glibc_sysroot = tmp.path().join("glibc_sysroot");
+
+    write_text(&glibc_sysroot.join("etc/ld.so.conf"), "/opt/conf_only\n");
+    let libconf = glibc_sysroot.join("opt/conf_only/libconf.so");
+    let libdefault = glibc_sysroot.join("usr/lib/aarch64-linux-gnu/libdefault.so");
+    let libextra = glibc_sysroot.join("opt/extra/libextra.so");
+    ElfFixture::aarch64().write_to(&libconf);
+    ElfFixture::aarch64().write_to(&libdefault);
+    ElfFixture::aarch64().write_to(&libextra);
+
+    let app = glibc_sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .needed(&["libconf.so", "libdefault.so", "libextra.so"])
+        .write_to(&app);
+
+    let with_conf = DependencyAnalyzer::new(glibc_sysroot.clone())
+        .strict_sysroot(true)
+        .add_library_path(PathBuf::from("/opt/extra"))
+        .analyze(&app)
+        .unwrap();
+    assert_eq!(
+        with_conf.libraries["libconf.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libconf).unwrap().as_path())
+    );
+    assert_eq!(
+        with_conf.libraries["libdefault.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libdefault).unwrap().as_path())
+    );
+    assert_eq!(
+        with_conf.libraries["libextra.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libextra).unwrap().as_path())
+    );
+
+    let without_conf = DependencyAnalyzer::new(glibc_sysroot)
+        .strict_sysroot(true)
+        .use_ld_so_conf(false)
+        .add_library_path(PathBuf::from("/opt/extra"))
+        .analyze(&app)
+        .unwrap();
+    assert!(!without_conf.libraries["libconf.so"].found());
+    assert_eq!(
+        without_conf.libraries["libdefault.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libdefault).unwrap().as_path())
+    );
+    assert_eq!(
+        without_conf.libraries["libextra.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libextra).unwrap().as_path())
+    );
+
+    let musl_sysroot = tmp.path().join("musl_sysroot");
+    write_text(
+        &musl_sysroot.join("etc/ld-musl-aarch64.path"),
+        "/opt/musl_conf\n",
+    );
+    let libmconf = musl_sysroot.join("opt/musl_conf/libmconf.so");
+    let libmdefault = musl_sysroot.join("usr/lib/libmdefault.so");
+    let libmextra = musl_sysroot.join("opt/musl_extra/libmextra.so");
+    ElfFixture::aarch64().write_to(&libmconf);
+    ElfFixture::aarch64().write_to(&libmdefault);
+    ElfFixture::aarch64().write_to(&libmextra);
+    ElfFixture::aarch64().write_to(&musl_sysroot.join("lib/ld-musl-aarch64.so.1"));
+
+    let musl_app = musl_sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .interpreter("/lib/ld-musl-aarch64.so.1")
+        .needed(&["libmconf.so", "libmdefault.so", "libmextra.so"])
+        .write_to(&musl_app);
+
+    let musl_without_conf = DependencyAnalyzer::new(musl_sysroot)
+        .strict_sysroot(true)
+        .use_ld_so_conf(false)
+        .add_library_path(PathBuf::from("/opt/musl_extra"))
+        .analyze(&musl_app)
+        .unwrap();
+    assert!(!musl_without_conf.libraries["libmconf.so"].found());
+    assert_eq!(
+        musl_without_conf.libraries["libmdefault.so"]
+            .realpath
+            .as_deref(),
+        Some(fs::canonicalize(&libmdefault).unwrap().as_path())
+    );
+    assert_eq!(
+        musl_without_conf.libraries["libmextra.so"]
+            .realpath
+            .as_deref(),
+        Some(fs::canonicalize(&libmextra).unwrap().as_path())
+    );
+}
+
+#[test]
+fn test_arm_float_abi_isolation_and_compatibility() {
+    let tmp = TempDir::new("arm_float_abi");
+    let sysroot = tmp.path().join("sysroot");
+
+    let hf_good = sysroot.join("usr/lib/arm-linux-gnueabihf/libhf.so");
+    let sf_only = sysroot.join("usr/lib/arm-linux-gnueabi/libsf_only.so");
+    let sf_in_lib = sysroot.join("lib/libmismatch_sf.so");
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_HARD).write_to(&hf_good);
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_SOFT).write_to(&sf_only);
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_SOFT).write_to(&sf_in_lib);
+
+    let sf_good = sysroot.join("usr/lib/arm-linux-gnueabi/libsf.so");
+    let hf_only = sysroot.join("usr/lib/arm-linux-gnueabihf/libhf_only.so");
+    let hf_in_lib = sysroot.join("lib/libmismatch_hf.so");
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_SOFT).write_to(&sf_good);
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_HARD).write_to(&hf_only);
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_HARD).write_to(&hf_in_lib);
+
+    let app_hf = sysroot.join("usr/bin/app_hf");
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_HARD)
+        .needed(&["libhf.so", "libsf_only.so", "libmismatch_sf.so"])
+        .write_to(&app_hf);
+
+    let hf_report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app_hf)
+        .unwrap();
+    assert_eq!(
+        hf_report.tree.libraries["libhf.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&hf_good).unwrap().as_path())
+    );
+    assert!(!hf_report.tree.libraries["libsf_only.so"].found());
+    assert!(!hf_report.rejected_candidates.contains_key("libsf_only.so"));
+    assert!(!hf_report.tree.libraries["libmismatch_sf.so"].found());
+    assert!(matches!(
+        hf_report.rejected_candidates["libmismatch_sf.so"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_machine: EM_ARM,
+            found_machine: EM_ARM,
+            expected_flags: EF_ARM_ABI_FLOAT_HARD,
+            found_flags: EF_ARM_ABI_FLOAT_SOFT,
+            ..
+        }
+    ));
+
+    let app_sf = sysroot.join("usr/bin/app_sf");
+    ElfFixture::arm(EF_ARM_ABI_FLOAT_SOFT)
+        .needed(&["libsf.so", "libhf_only.so", "libmismatch_hf.so"])
+        .write_to(&app_sf);
+
+    let sf_report = DependencyAnalyzer::new(sysroot)
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app_sf)
+        .unwrap();
+    assert_eq!(
+        sf_report.tree.libraries["libsf.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&sf_good).unwrap().as_path())
+    );
+    assert!(!sf_report.tree.libraries["libhf_only.so"].found());
+    assert!(!sf_report.rejected_candidates.contains_key("libhf_only.so"));
+    assert!(!sf_report.tree.libraries["libmismatch_hf.so"].found());
+    assert!(matches!(
+        sf_report.rejected_candidates["libmismatch_hf.so"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_machine: EM_ARM,
+            found_machine: EM_ARM,
+            expected_flags: EF_ARM_ABI_FLOAT_SOFT,
+            found_flags: EF_ARM_ABI_FLOAT_HARD,
+            ..
+        }
     ));
 }
