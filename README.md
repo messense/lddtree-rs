@@ -25,7 +25,7 @@ Add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lddtree = "0.5"
+lddtree = "0.6"
 ```
 
 ## Usage
