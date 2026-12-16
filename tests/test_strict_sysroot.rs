@@ -1,0 +1,1216 @@
+use std::collections::{HashSet, VecDeque};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use goblin::elf::{
+    dynamic::{DT_NEEDED, DT_NULL, DT_RPATH, DT_RUNPATH, DT_STRSZ, DT_STRTAB},
+    header::{
+        ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_FREEBSD, ELFOSABI_GNU,
+        ELFOSABI_NONE, EM_386, EM_AARCH64, EM_X86_64, ET_DYN, EV_CURRENT,
+    },
+    program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD},
+};
+use lddtree::{DependencyAnalyzer, DependencyTree, Error, RejectionReason};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = env::temp_dir().join(format!("lddtree_strict_{prefix}_{pid}_{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Clone)]
+struct ElfFixture {
+    is_64: bool,
+    little_endian: bool,
+    machine: u16,
+    osabi: u8,
+    flags: u32,
+    interpreter: Option<String>,
+    needed: Vec<String>,
+    rpaths: Vec<String>,
+    runpaths: Vec<String>,
+}
+
+impl ElfFixture {
+    fn aarch64() -> Self {
+        Self {
+            is_64: true,
+            little_endian: true,
+            machine: EM_AARCH64,
+            osabi: ELFOSABI_NONE,
+            flags: 0,
+            interpreter: None,
+            needed: Vec::new(),
+            rpaths: Vec::new(),
+            runpaths: Vec::new(),
+        }
+    }
+
+    fn x86_64() -> Self {
+        Self {
+            machine: EM_X86_64,
+            ..Self::aarch64()
+        }
+    }
+
+    fn i386() -> Self {
+        Self {
+            is_64: false,
+            machine: EM_386,
+            ..Self::aarch64()
+        }
+    }
+
+    fn osabi(mut self, osabi: u8) -> Self {
+        self.osabi = osabi;
+        self
+    }
+
+    fn interpreter(mut self, interp: impl Into<String>) -> Self {
+        self.interpreter = Some(interp.into());
+        self
+    }
+
+    fn needed(mut self, libs: &[&str]) -> Self {
+        self.needed = libs.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+
+    fn rpaths(mut self, paths: &[&str]) -> Self {
+        self.rpaths = paths.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+
+    fn runpaths(mut self, paths: &[&str]) -> Self {
+        self.runpaths = paths.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let write_u16 = |buf: &mut Vec<u8>, v: u16| {
+            let bytes = if self.little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf.extend_from_slice(&bytes);
+        };
+        let write_u32 = |buf: &mut Vec<u8>, v: u32| {
+            let bytes = if self.little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf.extend_from_slice(&bytes);
+        };
+        let write_u64 = |buf: &mut Vec<u8>, v: u64| {
+            let bytes = if self.little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf.extend_from_slice(&bytes);
+        };
+        let patch_u32 = |buf: &mut [u8], offset: usize, v: u32| {
+            let bytes = if self.little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf[offset..offset + 4].copy_from_slice(&bytes);
+        };
+        let patch_u64 = |buf: &mut [u8], offset: usize, v: u64| {
+            let bytes = if self.little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf[offset..offset + 8].copy_from_slice(&bytes);
+        };
+
+        let mut dynstr = vec![0u8];
+        let mut push_str = |s: &str| -> u64 {
+            let off = dynstr.len() as u64;
+            dynstr.extend_from_slice(s.as_bytes());
+            dynstr.push(0);
+            off
+        };
+
+        let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
+        for lib in &self.needed {
+            let off = push_str(lib);
+            dyn_entries.push((DT_NEEDED, off));
+        }
+        for rp in &self.rpaths {
+            let off = push_str(rp);
+            dyn_entries.push((DT_RPATH, off));
+        }
+        for runp in &self.runpaths {
+            let off = push_str(runp);
+            dyn_entries.push((DT_RUNPATH, off));
+        }
+
+        let ehdr_size: usize = if self.is_64 { 64 } else { 52 };
+        let phentsize: usize = if self.is_64 { 56 } else { 32 };
+        let phnum: usize = if self.interpreter.is_some() { 3 } else { 2 };
+
+        let mut offset = ehdr_size + phnum * phentsize;
+        let align8 = |n: usize| (n + 7) & !7;
+
+        let interp_bytes = self.interpreter.as_ref().map(|s| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        });
+        let interp_offset = if let Some(ref bytes) = interp_bytes {
+            offset = align8(offset);
+            let off = offset;
+            offset += bytes.len();
+            Some(off)
+        } else {
+            None
+        };
+
+        offset = align8(offset);
+        let dynstr_offset = offset;
+        offset += dynstr.len();
+
+        offset = align8(offset);
+        let dyn_offset = offset;
+        dyn_entries.push((DT_STRTAB, dynstr_offset as u64));
+        dyn_entries.push((DT_STRSZ, dynstr.len() as u64));
+        dyn_entries.push((DT_NULL, 0));
+
+        let dyn_entry_size = if self.is_64 { 16 } else { 8 };
+        let dyn_size = dyn_entries.len() * dyn_entry_size;
+        let total_size = dyn_offset + dyn_size;
+
+        let mut buf = Vec::with_capacity(total_size);
+        buf.extend_from_slice(b"\x7fELF");
+        buf.push(if self.is_64 { ELFCLASS64 } else { ELFCLASS32 });
+        buf.push(if self.little_endian {
+            ELFDATA2LSB
+        } else {
+            ELFDATA2MSB
+        });
+        buf.push(EV_CURRENT);
+        buf.push(self.osabi);
+        buf.extend_from_slice(&[0u8; 8]);
+
+        write_u16(&mut buf, ET_DYN);
+        write_u16(&mut buf, self.machine);
+        write_u32(&mut buf, u32::from(EV_CURRENT));
+        if self.is_64 {
+            write_u64(&mut buf, 0);
+            write_u64(&mut buf, ehdr_size as u64);
+            write_u64(&mut buf, 0);
+        } else {
+            write_u32(&mut buf, 0);
+            write_u32(&mut buf, ehdr_size as u32);
+            write_u32(&mut buf, 0);
+        }
+        write_u32(&mut buf, self.flags);
+        write_u16(&mut buf, ehdr_size as u16);
+        write_u16(&mut buf, phentsize as u16);
+        write_u16(&mut buf, phnum as u16);
+        write_u16(&mut buf, 0);
+        write_u16(&mut buf, 0);
+        write_u16(&mut buf, 0);
+        assert_eq!(buf.len(), ehdr_size);
+
+        let write_phdr = |buf: &mut Vec<u8>,
+                          p_type: u32,
+                          p_flags: u32,
+                          p_offset: u64,
+                          p_vaddr: u64,
+                          p_filesz: u64,
+                          p_memsz: u64,
+                          p_align: u64| {
+            if self.is_64 {
+                write_u32(buf, p_type);
+                write_u32(buf, p_flags);
+                write_u64(buf, p_offset);
+                write_u64(buf, p_vaddr);
+                write_u64(buf, p_vaddr);
+                write_u64(buf, p_filesz);
+                write_u64(buf, p_memsz);
+                write_u64(buf, p_align);
+            } else {
+                write_u32(buf, p_type);
+                write_u32(buf, p_offset as u32);
+                write_u32(buf, p_vaddr as u32);
+                write_u32(buf, p_vaddr as u32);
+                write_u32(buf, p_filesz as u32);
+                write_u32(buf, p_memsz as u32);
+                write_u32(buf, p_flags);
+                write_u32(buf, p_align as u32);
+            }
+        };
+
+        let load_phdr_start = buf.len();
+        write_phdr(&mut buf, PT_LOAD, PF_R | PF_X, 0, 0, 0, 0, 0x1000);
+        write_phdr(
+            &mut buf,
+            PT_DYNAMIC,
+            PF_R | PF_W,
+            dyn_offset as u64,
+            dyn_offset as u64,
+            dyn_size as u64,
+            dyn_size as u64,
+            if self.is_64 { 8 } else { 4 },
+        );
+        if let (Some(off), Some(bytes)) = (interp_offset, &interp_bytes) {
+            write_phdr(
+                &mut buf,
+                PT_INTERP,
+                PF_R,
+                off as u64,
+                off as u64,
+                bytes.len() as u64,
+                bytes.len() as u64,
+                1,
+            );
+        }
+
+        if let (Some(off), Some(bytes)) = (interp_offset, &interp_bytes) {
+            buf.resize(off, 0);
+            buf.extend_from_slice(bytes);
+        }
+        buf.resize(dynstr_offset, 0);
+        buf.extend_from_slice(&dynstr);
+        buf.resize(dyn_offset, 0);
+        for (tag, val) in dyn_entries {
+            if self.is_64 {
+                write_u64(&mut buf, tag);
+                write_u64(&mut buf, val);
+            } else {
+                write_u32(&mut buf, tag as u32);
+                write_u32(&mut buf, val as u32);
+            }
+        }
+
+        let final_len = buf.len();
+        if self.is_64 {
+            patch_u64(&mut buf, load_phdr_start + 32, final_len as u64);
+            patch_u64(&mut buf, load_phdr_start + 40, final_len as u64);
+        } else {
+            patch_u32(&mut buf, load_phdr_start + 16, final_len as u32);
+            patch_u32(&mut buf, load_phdr_start + 20, final_len as u32);
+        }
+
+        buf
+    }
+
+    fn write_to(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, self.build()).expect("write elf fixture");
+    }
+}
+
+fn write_text(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write text file");
+}
+
+#[cfg(unix)]
+fn symlink_path(target: &str, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).expect("create symlink parent");
+    }
+    std::os::unix::fs::symlink(target, link).expect("create symlink");
+}
+
+fn bfs_dependency_chains(tree: &DependencyTree) -> Vec<Vec<String>> {
+    let mut chains = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for dep in &tree.needed {
+        if visited.insert(dep.clone()) {
+            queue.push_back(vec![dep.clone()]);
+        }
+    }
+    while let Some(chain) = queue.pop_front() {
+        let leaf = chain.last().unwrap().clone();
+        chains.push(chain.clone());
+        if let Some(lib) = tree.libraries.get(&leaf) {
+            for next in &lib.needed {
+                if visited.insert(next.clone()) {
+                    let mut next_chain = chain.clone();
+                    next_chain.push(next.clone());
+                    queue.push_back(next_chain);
+                }
+            }
+        }
+    }
+    chains
+}
+
+#[test]
+fn test_absolute_dt_needed_isolated_from_host() {
+    let tmp = TempDir::new("abs_dt_needed");
+    let sysroot = tmp.path().join("sysroot");
+    let host_only = tmp.path().join("host_only");
+    fs::create_dir_all(&sysroot).unwrap();
+
+    let host_lib = host_only.join("libsecret.so");
+    ElfFixture::aarch64().write_to(&host_lib);
+
+    let abs_needed = if cfg!(unix) {
+        host_lib.to_str().unwrap().to_string()
+    } else {
+        "/opt/host_only/libsecret.so".to_string()
+    };
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64().needed(&[&abs_needed]).write_to(&app);
+
+    #[cfg(unix)]
+    {
+        let legacy = DependencyAnalyzer::new(sysroot.clone())
+            .analyze(&app)
+            .unwrap();
+        assert!(
+            legacy.libraries[&abs_needed].found(),
+            "legacy non-strict mode is expected to leak host absolute DT_NEEDED"
+        );
+    }
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    assert!(!report.tree.libraries[&abs_needed].found());
+
+    let staged = sysroot.join(abs_needed.trim_start_matches('/'));
+    ElfFixture::aarch64().write_to(&staged);
+    let report_after = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    let lib = &report_after.tree.libraries[&abs_needed];
+    assert!(lib.found());
+    assert_eq!(
+        lib.realpath.as_deref(),
+        Some(fs::canonicalize(&staged).unwrap().as_path())
+    );
+}
+
+#[test]
+fn test_host_cwd_and_ld_library_path_decoys_ignored_in_strict_mode() {
+    if let (Some(sysroot), Some(app)) = (
+        env::var_os("LDDTREE_TEST_DECOY_SYSROOT"),
+        env::var_os("LDDTREE_TEST_DECOY_APP"),
+    ) {
+        let sysroot = PathBuf::from(sysroot);
+        let app = PathBuf::from(app);
+
+        #[cfg(unix)]
+        {
+            let legacy_root = DependencyAnalyzer::default().analyze(&app).unwrap();
+            assert!(
+                legacy_root.libraries["libcwd.so"].found(),
+                "legacy mode with root='/' should resolve empty RPATH from host CWD"
+            );
+            assert!(
+                legacy_root.libraries["libenv.so"].found(),
+                "legacy mode with root='/' should resolve from LD_LIBRARY_PATH"
+            );
+        }
+        let legacy_sysroot = DependencyAnalyzer::new(sysroot.clone())
+            .analyze(&app)
+            .unwrap();
+        assert!(
+            !legacy_sysroot.rpath.is_empty(),
+            "legacy mode leaks host CWD into rpath on empty RPATH entry"
+        );
+
+        let strict = DependencyAnalyzer::new(sysroot.clone())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&app)
+            .unwrap();
+        assert!(!strict.tree.libraries["libcwd.so"].found());
+        assert!(!strict.tree.libraries["libenv.so"].found());
+        assert!(strict.tree.rpath.is_empty());
+
+        #[cfg(unix)]
+        {
+            let strict_root = DependencyAnalyzer::default()
+                .strict_sysroot(true)
+                .analyze_with_diagnostics(&app)
+                .unwrap();
+            assert!(!strict_root.tree.libraries["libcwd.so"].found());
+            assert!(!strict_root.tree.libraries["libenv.so"].found());
+            assert!(strict_root.tree.rpath.is_empty());
+        }
+        return;
+    }
+
+    let tmp = TempDir::new("host_decoys");
+    let sysroot = tmp.path().join("sysroot");
+    let host_cwd = tmp.path().join("host_cwd");
+    let host_env_dir = tmp.path().join("host_env");
+    fs::create_dir_all(&sysroot).unwrap();
+    fs::create_dir_all(&host_cwd).unwrap();
+    fs::create_dir_all(&host_env_dir).unwrap();
+
+    ElfFixture::aarch64().write_to(&host_cwd.join("libcwd.so"));
+    ElfFixture::aarch64().write_to(&host_env_dir.join("libenv.so"));
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .rpaths(&[""])
+        .needed(&["libcwd.so", "libenv.so"])
+        .write_to(&app);
+
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_host_cwd_and_ld_library_path_decoys_ignored_in_strict_mode",
+            "--nocapture",
+        ])
+        .current_dir(&host_cwd)
+        .env("LD_LIBRARY_PATH", &host_env_dir)
+        .env("LDDTREE_TEST_DECOY_SYSROOT", &sysroot)
+        .env("LDDTREE_TEST_DECOY_APP", &app)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "isolated decoy test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_absolute_and_directory_symlinks_inside_sysroot_and_host_escape_blocked() {
+    let tmp = TempDir::new("symlinks");
+    let sysroot = tmp.path().join("sysroot");
+    let host_outside = tmp.path().join("outside");
+    fs::create_dir_all(sysroot.join("usr/lib")).unwrap();
+    fs::create_dir_all(&host_outside).unwrap();
+
+    let libfoo_real = sysroot.join("usr/lib/libfoo.so.1");
+    let libbar_real = sysroot.join("usr/lib/libbar.so.1");
+    ElfFixture::aarch64().write_to(&libfoo_real);
+    ElfFixture::aarch64().write_to(&libbar_real);
+
+    let host_decoy = host_outside.join("libhost.so");
+    ElfFixture::aarch64().write_to(&host_decoy);
+
+    symlink_path("/usr/lib", &sysroot.join("lib"));
+    symlink_path("/usr/lib/libfoo.so.1", &sysroot.join("usr/lib/libfoo.so"));
+    symlink_path(
+        host_decoy.to_str().unwrap(),
+        &sysroot.join("usr/lib/libhost.so"),
+    );
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .needed(&["libfoo.so", "libbar.so.1", "libhost.so"])
+        .write_to(&app);
+
+    let legacy = DependencyAnalyzer::new(sysroot.clone())
+        .analyze(&app)
+        .unwrap();
+    assert!(
+        legacy.libraries["libhost.so"].found(),
+        "legacy mode follows host symlink outside sysroot"
+    );
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    let libfoo = &report.tree.libraries["libfoo.so"];
+    assert!(libfoo.found());
+    assert_eq!(
+        libfoo.realpath.as_deref(),
+        Some(fs::canonicalize(&libfoo_real).unwrap().as_path())
+    );
+
+    let libbar = &report.tree.libraries["libbar.so.1"];
+    assert!(libbar.found());
+    assert_eq!(
+        libbar.realpath.as_deref(),
+        Some(fs::canonicalize(&libbar_real).unwrap().as_path())
+    );
+
+    assert!(!report.tree.libraries["libhost.so"].found());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_relative_symlinks_traversal_escapes_and_symlink_loops() {
+    let tmp = TempDir::new("rel_symlinks_loops");
+    let sysroot = tmp.path().join("sysroot");
+    let outside_lib = tmp.path().join("outside.so");
+    ElfFixture::aarch64().write_to(&outside_lib);
+
+    let good_real = sysroot.join("usr/private/libgood.so.1");
+    ElfFixture::aarch64().write_to(&good_real);
+    symlink_path(
+        "../private/libgood.so.1",
+        &sysroot.join("usr/lib/libgood.so"),
+    );
+
+    symlink_path("../../../../outside.so", &sysroot.join("lib/libescape.so"));
+
+    symlink_path("libloop_b.so", &sysroot.join("lib/libloop_a.so"));
+    symlink_path("libloop_a.so", &sysroot.join("lib/libloop_b.so"));
+
+    symlink_path("libselfloop.so", &sysroot.join("lib/libselfloop.so"));
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .rpaths(&["$ORIGIN/../../../../outside_dir"])
+        .needed(&[
+            "libgood.so",
+            "libescape.so",
+            "libloop_a.so",
+            "libselfloop.so",
+            "/lib/../../outside.so",
+        ])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(
+        report.tree.libraries["libgood.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&good_real).unwrap().as_path())
+    );
+
+    for blocked in [
+        "libescape.so",
+        "libloop_a.so",
+        "libselfloop.so",
+        "/lib/../../outside.so",
+    ] {
+        assert!(
+            !report.tree.libraries[blocked].found(),
+            "{blocked} must not resolve"
+        );
+        let rejected = report
+            .rejected_candidates
+            .get(blocked)
+            .unwrap_or_else(|| panic!("expected rejected candidate for {blocked}"));
+        assert!(
+            rejected
+                .iter()
+                .any(|c| matches!(c.reason, RejectionReason::PathResolution(_))),
+            "expected PathResolution rejection for {blocked}, got {rejected:?}"
+        );
+    }
+
+    assert!(
+        report.rejected_candidates["libloop_a.so"]
+            .iter()
+            .any(|c| matches!(&c.reason, RejectionReason::PathResolution(msg) if msg.contains("symbolic links")))
+    );
+    assert!(
+        report.rejected_candidates["libselfloop.so"]
+            .iter()
+            .any(|c| matches!(&c.reason, RejectionReason::PathResolution(msg) if msg.contains("symbolic links")))
+    );
+}
+
+#[test]
+fn test_origin_expansion_in_app_symlinked_app_outside_app_and_transitive_deps() {
+    let tmp = TempDir::new("origin");
+    let sysroot = tmp.path().join("sysroot");
+
+    let app = sysroot.join("opt/app/bin/app");
+    let liba = sysroot.join("opt/app/lib/liba.so");
+    let libb = sysroot.join("opt/app/sub/libb.so");
+    let libextra = sysroot.join("opt/app/extra/libextra.so");
+
+    ElfFixture::aarch64()
+        .rpaths(&["$ORIGIN/../lib:${ORIGIN}/../extra"])
+        .needed(&["liba.so", "libextra.so"])
+        .write_to(&app);
+    ElfFixture::aarch64()
+        .runpaths(&["$ORIGIN/../sub"])
+        .needed(&["libb.so"])
+        .write_to(&liba);
+    ElfFixture::aarch64().write_to(&libb);
+    ElfFixture::aarch64().write_to(&libextra);
+
+    let legacy = DependencyAnalyzer::new(sysroot.clone())
+        .analyze(&app)
+        .unwrap();
+    assert!(
+        !legacy.libraries["liba.so"].found(),
+        "legacy mode double-prefixes $ORIGIN under custom sysroot"
+    );
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    assert_eq!(
+        report.tree.libraries["liba.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&liba).unwrap().as_path())
+    );
+    assert_eq!(
+        report.tree.libraries["libb.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libb).unwrap().as_path())
+    );
+    assert_eq!(
+        report.tree.libraries["libextra.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libextra).unwrap().as_path())
+    );
+
+    #[cfg(unix)]
+    {
+        let link = sysroot.join("usr/bin/app_link");
+        symlink_path("/opt/app/bin/app", &link);
+        let sym_report = DependencyAnalyzer::new(sysroot.clone())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&link)
+            .unwrap();
+        assert_eq!(
+            sym_report.tree.libraries["liba.so"].realpath.as_deref(),
+            Some(fs::canonicalize(&liba).unwrap().as_path())
+        );
+        assert_eq!(
+            sym_report.tree.libraries["libb.so"].realpath.as_deref(),
+            Some(fs::canonicalize(&libb).unwrap().as_path())
+        );
+    }
+
+    let outside_dir = tmp.path().join("outside_bin");
+    let outside_app = outside_dir.join("app");
+    let outside_sibling = outside_dir.join("libneighbor.so");
+    ElfFixture::aarch64()
+        .rpaths(&["$ORIGIN"])
+        .needed(&["libneighbor.so", "$ORIGIN/libneighbor.so"])
+        .write_to(&outside_app);
+    ElfFixture::aarch64().write_to(&outside_sibling);
+
+    let outside_report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&outside_app)
+        .unwrap();
+    assert!(!outside_report.tree.libraries["libneighbor.so"].found());
+    assert!(!outside_report.tree.libraries["$ORIGIN/libneighbor.so"].found());
+    assert!(outside_report.tree.rpath.is_empty());
+    assert!(
+        outside_report
+            .rejected_candidates
+            .contains_key("$ORIGIN/libneighbor.so")
+    );
+}
+
+#[test]
+fn test_rpath_inheritance_vs_runpath_direct_only_and_precedence() {
+    let tmp = TempDir::new("rpath_runpath");
+    let sysroot = tmp.path().join("sysroot");
+
+    let rpath_dir = sysroot.join("opt/rpath_libs");
+    let runpath_dir = sysroot.join("opt/runpath_libs");
+
+    let liba_rpath = rpath_dir.join("libA.so");
+    let libb_rpath = rpath_dir.join("libB.so");
+    ElfFixture::aarch64()
+        .needed(&["libB.so"])
+        .write_to(&liba_rpath);
+    ElfFixture::aarch64().write_to(&libb_rpath);
+
+    let liba_runpath = runpath_dir.join("libA.so");
+    let libb_runpath = runpath_dir.join("libB.so");
+    ElfFixture::aarch64()
+        .needed(&["libB.so"])
+        .write_to(&liba_runpath);
+    ElfFixture::aarch64().write_to(&libb_runpath);
+
+    let app_rpath = sysroot.join("usr/bin/app_rpath");
+    ElfFixture::aarch64()
+        .rpaths(&["/opt/rpath_libs"])
+        .needed(&["libA.so"])
+        .write_to(&app_rpath);
+    let r1 = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze(&app_rpath)
+        .unwrap();
+    assert_eq!(
+        r1.libraries["libA.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&liba_rpath).unwrap().as_path())
+    );
+    assert_eq!(
+        r1.libraries["libB.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libb_rpath).unwrap().as_path())
+    );
+
+    let app_runpath = sysroot.join("usr/bin/app_runpath");
+    ElfFixture::aarch64()
+        .runpaths(&["/opt/runpath_libs"])
+        .needed(&["libA.so"])
+        .write_to(&app_runpath);
+    let r2 = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze(&app_runpath)
+        .unwrap();
+    assert_eq!(
+        r2.libraries["libA.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&liba_runpath).unwrap().as_path())
+    );
+    assert!(!r2.libraries["libB.so"].found());
+
+    let app_both = sysroot.join("usr/bin/app_both");
+    ElfFixture::aarch64()
+        .rpaths(&["/opt/rpath_libs"])
+        .runpaths(&["/opt/runpath_libs"])
+        .needed(&["libA.so"])
+        .write_to(&app_both);
+    let r3 = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze(&app_both)
+        .unwrap();
+    assert_eq!(
+        r3.libraries["libA.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&liba_runpath).unwrap().as_path())
+    );
+    assert!(!r3.libraries["libB.so"].found());
+    assert_eq!(r3.rpath, vec!["/opt/runpath_libs"]);
+}
+
+#[test]
+fn test_missing_transitive_cycles_and_diamond_chain_reconstruction() {
+    let tmp = TempDir::new("graph");
+    let sysroot = tmp.path().join("sysroot");
+    let libdir = sysroot.join("usr/lib");
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .needed(&["libA.so", "libB.so", "libCycle1.so", "libSelf.so"])
+        .write_to(&app);
+    ElfFixture::aarch64()
+        .needed(&["libC.so", "libMissing.so"])
+        .write_to(&libdir.join("libA.so"));
+    ElfFixture::aarch64()
+        .needed(&["libC.so"])
+        .write_to(&libdir.join("libB.so"));
+    ElfFixture::aarch64().write_to(&libdir.join("libC.so"));
+    ElfFixture::aarch64()
+        .needed(&["libCycle2.so"])
+        .write_to(&libdir.join("libCycle1.so"));
+    ElfFixture::aarch64()
+        .needed(&["libCycle1.so"])
+        .write_to(&libdir.join("libCycle2.so"));
+    ElfFixture::aarch64()
+        .needed(&["libSelf.so"])
+        .write_to(&libdir.join("libSelf.so"));
+
+    let tree = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze(&app)
+        .unwrap();
+
+    assert!(tree.libraries["libA.so"].found());
+    assert!(tree.libraries["libB.so"].found());
+    assert!(tree.libraries["libC.so"].found());
+    assert!(tree.libraries["libCycle1.so"].found());
+    assert!(tree.libraries["libCycle2.so"].found());
+    assert!(tree.libraries["libSelf.so"].found());
+    assert!(!tree.libraries["libMissing.so"].found());
+
+    let chains = bfs_dependency_chains(&tree);
+    assert!(chains.contains(&vec!["libA.so".to_string(), "libC.so".to_string()]));
+    assert!(chains.contains(&vec!["libA.so".to_string(), "libMissing.so".to_string()]));
+    assert!(chains.contains(&vec![
+        "libCycle1.so".to_string(),
+        "libCycle2.so".to_string()
+    ]));
+}
+
+#[test]
+fn test_cross_arch_multiarch_compatibility_and_diagnostics() {
+    let tmp = TempDir::new("cross_arch");
+    let sysroot = tmp.path().join("sysroot");
+
+    let multiarch = sysroot.join("usr/lib/aarch64-linux-gnu");
+    for name in [
+        "libz.so.1",
+        "libpthread.so.0",
+        "libm.so.6",
+        "libdl.so.2",
+        "libc.so.6",
+    ] {
+        ElfFixture::aarch64()
+            .osabi(ELFOSABI_GNU)
+            .write_to(&multiarch.join(name));
+    }
+    ElfFixture::aarch64().write_to(&sysroot.join("lib/ld-linux-aarch64.so.1"));
+
+    let test_elf_report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics("tests/test.elf")
+        .unwrap();
+    assert_eq!(test_elf_report.tree.libraries.len(), 6);
+    for (name, lib) in &test_elf_report.tree.libraries {
+        assert!(
+            lib.found(),
+            "expected {name} to resolve in multiarch sysroot"
+        );
+    }
+
+    let early = sysroot.join("opt/early");
+    let late = sysroot.join("opt/late");
+    ElfFixture::x86_64().write_to(&early.join("libmixed.so"));
+    let good_mixed = late.join("libmixed.so");
+    ElfFixture::aarch64().write_to(&good_mixed);
+
+    ElfFixture::x86_64().write_to(&early.join("libwrongarch.so"));
+    ElfFixture::i386().write_to(&early.join("libwrongclass.so"));
+    ElfFixture::aarch64()
+        .osabi(ELFOSABI_FREEBSD)
+        .write_to(&early.join("libfreebsd.so"));
+    write_text(&early.join("libcorrupt.so"), "not an elf binary");
+    write_text(&early.join("libempty.so"), "");
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .rpaths(&["/opt/early:/opt/late"])
+        .needed(&[
+            "libmixed.so",
+            "libwrongarch.so",
+            "libwrongclass.so",
+            "libfreebsd.so",
+            "libcorrupt.so",
+            "libempty.so",
+        ])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(
+        report.tree.libraries["libmixed.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&good_mixed).unwrap().as_path())
+    );
+    assert!(matches!(
+        report.rejected_candidates["libmixed.so"]
+            .first()
+            .map(|c| &c.reason),
+        Some(RejectionReason::IncompatibleElf {
+            expected_machine: EM_AARCH64,
+            found_machine: EM_X86_64,
+            expected_is_64: true,
+            found_is_64: true,
+            ..
+        })
+    ));
+
+    assert!(!report.tree.libraries["libwrongarch.so"].found());
+    assert!(matches!(
+        report.rejected_candidates["libwrongarch.so"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_machine: EM_AARCH64,
+            found_machine: EM_X86_64,
+            ..
+        }
+    ));
+
+    assert!(!report.tree.libraries["libwrongclass.so"].found());
+    assert!(matches!(
+        report.rejected_candidates["libwrongclass.so"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_is_64: true,
+            found_is_64: false,
+            ..
+        }
+    ));
+
+    assert!(!report.tree.libraries["libfreebsd.so"].found());
+    assert!(matches!(
+        report.rejected_candidates["libfreebsd.so"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_osabi: ELFOSABI_NONE,
+            found_osabi: ELFOSABI_FREEBSD,
+            ..
+        }
+    ));
+
+    assert!(!report.tree.libraries["libcorrupt.so"].found());
+    assert_eq!(
+        report.rejected_candidates["libcorrupt.so"][0].reason,
+        RejectionReason::InvalidElf
+    );
+    assert!(!report.tree.libraries["libempty.so"].found());
+    assert_eq!(
+        report.rejected_candidates["libempty.so"][0].reason,
+        RejectionReason::InvalidElf
+    );
+}
+
+#[test]
+fn test_interpreter_ld_so_conf_musl_and_additional_paths() {
+    let tmp = TempDir::new("config_and_interp");
+    let sysroot = tmp.path().join("sysroot");
+    let outside = tmp.path().join("outside_conf");
+
+    write_text(&outside.join("leak.conf"), "/opt/leaked\n");
+    ElfFixture::aarch64().write_to(&sysroot.join("opt/leaked/libleaked.so"));
+
+    write_text(
+        &sysroot.join("etc/ld.so.conf"),
+        "# comment\nhwcap 0 nosegneg\ninclude ld.so.conf.d/*.conf\ninclude ../../outside_conf/*.conf\nrelative/dir\n/opt/from_root_conf\n",
+    );
+    write_text(
+        &sysroot.join("etc/ld.so.conf.d/01-vendor.conf"),
+        "/opt/from_include # inline comment\ninclude /etc/ld.so.conf\n",
+    );
+
+    let from_include = sysroot.join("opt/from_include/libinc.so");
+    let from_root_conf = sysroot.join("opt/from_root_conf/libconf.so");
+    let from_additional_target = sysroot.join("opt/vendor1/libv1.so");
+    let from_additional_prefixed = sysroot.join("opt/vendor2/libv2.so");
+    let outside_additional = tmp.path().join("host_vendor/libhostv.so");
+
+    ElfFixture::aarch64().write_to(&from_include);
+    ElfFixture::aarch64().write_to(&from_root_conf);
+    ElfFixture::aarch64().write_to(&from_additional_target);
+    ElfFixture::aarch64().write_to(&from_additional_prefixed);
+    ElfFixture::aarch64().write_to(&outside_additional);
+
+    let interp_real = sysroot.join("usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1");
+    ElfFixture::aarch64().write_to(&interp_real);
+    #[cfg(unix)]
+    symlink_path(
+        "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+        &sysroot.join("lib/ld-linux-aarch64.so.1"),
+    );
+    #[cfg(not(unix))]
+    ElfFixture::aarch64().write_to(&sysroot.join("lib/ld-linux-aarch64.so.1"));
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .interpreter("/lib/ld-linux-aarch64.so.1")
+        .needed(&[
+            "libinc.so",
+            "libconf.so",
+            "libleaked.so",
+            "libv1.so",
+            "libv2.so",
+            "libhostv.so",
+        ])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .library_paths(vec![
+            PathBuf::from("/opt/vendor1"),
+            sysroot.join("opt/vendor2"),
+            outside_additional.parent().unwrap().to_path_buf(),
+            PathBuf::from("relative/ignored"),
+        ])
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(
+        report.tree.libraries["libinc.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&from_include).unwrap().as_path())
+    );
+    assert_eq!(
+        report.tree.libraries["libconf.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&from_root_conf).unwrap().as_path())
+    );
+    assert!(!report.tree.libraries["libleaked.so"].found());
+    assert_eq!(
+        report.tree.libraries["libv1.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&from_additional_target).unwrap().as_path())
+    );
+    assert_eq!(
+        report.tree.libraries["libv2.so"].realpath.as_deref(),
+        Some(
+            fs::canonicalize(&from_additional_prefixed)
+                .unwrap()
+                .as_path()
+        )
+    );
+    assert!(!report.tree.libraries["libhostv.so"].found());
+    assert!(report.tree.libraries["ld-linux-aarch64.so.1"].found());
+    #[cfg(unix)]
+    assert_eq!(
+        report.tree.libraries["ld-linux-aarch64.so.1"]
+            .realpath
+            .as_deref(),
+        Some(fs::canonicalize(&interp_real).unwrap().as_path())
+    );
+
+    let bad_interp_sysroot = tmp.path().join("bad_interp_sysroot");
+    ElfFixture::x86_64().write_to(&bad_interp_sysroot.join("lib/ld-linux-aarch64.so.1"));
+    let app_bad_interp = bad_interp_sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .interpreter("/lib/ld-linux-aarch64.so.1")
+        .write_to(&app_bad_interp);
+    let bad_interp_report = DependencyAnalyzer::new(bad_interp_sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app_bad_interp)
+        .unwrap();
+    assert!(!bad_interp_report.tree.libraries["ld-linux-aarch64.so.1"].found());
+    assert!(matches!(
+        bad_interp_report.rejected_candidates["ld-linux-aarch64.so.1"][0].reason,
+        RejectionReason::IncompatibleElf {
+            expected_machine: EM_AARCH64,
+            found_machine: EM_X86_64,
+            ..
+        }
+    ));
+
+    #[cfg(unix)]
+    {
+        let esc_interp_sysroot = tmp.path().join("esc_interp_sysroot");
+        symlink_path(
+            "../../../outside_ld.so",
+            &esc_interp_sysroot.join("lib/ld-linux-aarch64.so.1"),
+        );
+        let app_esc = esc_interp_sysroot.join("usr/bin/app");
+        ElfFixture::aarch64()
+            .interpreter("/lib/ld-linux-aarch64.so.1")
+            .write_to(&app_esc);
+        let esc_report = DependencyAnalyzer::new(esc_interp_sysroot)
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&app_esc)
+            .unwrap();
+        assert!(!esc_report.tree.libraries["ld-linux-aarch64.so.1"].found());
+        assert!(matches!(
+            esc_report.rejected_candidates["ld-linux-aarch64.so.1"][0].reason,
+            RejectionReason::PathResolution(_)
+        ));
+    }
+
+    let musl_sysroot = tmp.path().join("musl_sysroot");
+    write_text(
+        &musl_sysroot.join("etc/ld-musl-aarch64.path"),
+        "/opt/musl-a:/opt/musl-b\n/opt/musl-c\n",
+    );
+    let libm_a = musl_sysroot.join("opt/musl-a/libma.so");
+    let libm_c = musl_sysroot.join("opt/musl-c/libmc.so");
+    ElfFixture::aarch64().write_to(&libm_a);
+    ElfFixture::aarch64().write_to(&libm_c);
+    ElfFixture::aarch64().write_to(&musl_sysroot.join("lib/ld-musl-aarch64.so.1"));
+    let musl_app = musl_sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .interpreter("/lib/ld-musl-aarch64.so.1")
+        .needed(&["libma.so", "libmc.so"])
+        .write_to(&musl_app);
+    let musl_report = DependencyAnalyzer::new(musl_sysroot)
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&musl_app)
+        .unwrap();
+    assert_eq!(
+        musl_report.tree.libraries["libma.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libm_a).unwrap().as_path())
+    );
+    assert_eq!(
+        musl_report.tree.libraries["libmc.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libm_c).unwrap().as_path())
+    );
+    assert!(musl_report.tree.libraries["ld-musl-aarch64.so.1"].found());
+}
+
+#[test]
+fn test_empty_relative_and_unsupported_dynamic_tokens() {
+    let tmp = TempDir::new("tokens");
+    let sysroot = tmp.path().join("sysroot");
+
+    let libgood = sysroot.join("lib/libgood.so");
+    ElfFixture::aarch64().write_to(&libgood);
+    ElfFixture::aarch64().write_to(&sysroot.join("usr/bin/librel.so"));
+
+    let app = sysroot.join("usr/bin/app");
+    ElfFixture::aarch64()
+        .rpaths(&[":lib:./lib:$LIB:${PLATFORM}:$ORIGIN_EXTRA:/lib:"])
+        .needed(&[
+            "libgood.so",
+            "./librel.so",
+            "$LIB/libgood.so",
+            "${PLATFORM}/libgood.so",
+            "$ORIGIN_EXTRA/libgood.so",
+        ])
+        .write_to(&app);
+
+    let report = DependencyAnalyzer::new(sysroot.clone())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+
+    assert_eq!(report.tree.rpath, vec!["/lib"]);
+    assert_eq!(
+        report.tree.libraries["libgood.so"].realpath.as_deref(),
+        Some(fs::canonicalize(&libgood).unwrap().as_path())
+    );
+
+    for rejected_dep in [
+        "./librel.so",
+        "$LIB/libgood.so",
+        "${PLATFORM}/libgood.so",
+        "$ORIGIN_EXTRA/libgood.so",
+    ] {
+        assert!(!report.tree.libraries[rejected_dep].found());
+        assert!(matches!(
+            report.rejected_candidates[rejected_dep][0].reason,
+            RejectionReason::PathResolution(_)
+        ));
+    }
+}
+
+#[test]
+fn test_invalid_sysroot_returns_io_error() {
+    let tmp = TempDir::new("invalid_root");
+    let missing = tmp.path().join("does_not_exist");
+    let file_as_root = tmp.path().join("not_a_dir");
+    write_text(&file_as_root, "hello");
+
+    let app = tmp.path().join("app");
+    ElfFixture::aarch64().write_to(&app);
+
+    assert!(matches!(
+        DependencyAnalyzer::new(missing)
+            .strict_sysroot(true)
+            .analyze(&app),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(
+        DependencyAnalyzer::new(file_as_root)
+            .strict_sysroot(true)
+            .analyze(&app),
+        Err(Error::Io(_))
+    ));
+}
