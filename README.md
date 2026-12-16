@@ -56,6 +56,29 @@ let deps = DependencyAnalyzer::new("/path/to/sysroot".into())
     .unwrap();
 ```
 
+### Strict sysroot isolation
+
+Enable `strict_sysroot(true)` when auditing cross-compiled ELF binaries against a staged target filesystem. In strict mode, ELF resolution resolves absolute and relative symlinks against `root` and rejects traversal above `root`. It ignores host `LD_LIBRARY_PATH`, host `/etc/ld.so.conf`, and the host working directory. Set `use_ld_so_conf(false)` to skip target `/etc/ld.so.conf` and `/etc/ld-musl-<arch>.path` files inside `root` while keeping target default directories and explicit library paths. Call `analyze_with_diagnostics` to inspect rejected candidates in `report.rejected_candidates` and raw `DT_NEEDED` dependency edges in `report.edges`.
+
+```rust,no_run
+use lddtree::DependencyAnalyzer;
+use std::path::PathBuf;
+
+let report = DependencyAnalyzer::new(PathBuf::from("/path/to/sysroot"))
+    .strict_sysroot(true)
+    .add_library_path(PathBuf::from("/opt/vendor/lib"))
+    .analyze_with_diagnostics("/path/to/sysroot/usr/bin/app")
+    .unwrap();
+
+for (name, lib) in &report.tree.libraries {
+    if !lib.found() {
+        println!("{name}: unresolved ({:?})", report.rejected_candidates.get(name));
+    }
+}
+```
+
+The first load of a shared object determines its `$ORIGIN` and dependencies. Aliases keep their own lookup keys and edges, but reuse that first load's dependencies. Strict mode identifies files by device and inode on Unix and by resolved path elsewhere. Distinct objects can each request `$ORIGIN/local.so` and resolve it to different libraries.
+
 ## Command line utility
 
 There is also a simple CLI utility which can be installed via:
