@@ -4,7 +4,7 @@
 //!
 //! This does not work like `ldd` in that we do not execute/load code (only read
 //! files on disk).
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -204,6 +204,8 @@ impl DependencyAnalyzer {
     ///   unless disabled with [`use_ld_so_conf(false)`](Self::use_ld_so_conf).
     /// - Populates [`AnalysisReport::edges`] with each declared `DT_NEEDED` entry and
     ///   its resolved key in [`DependencyTree::libraries`].
+    /// - Keeps aliases as separate lookup keys, but uses the first load's origin
+    ///   and dependencies for every alias of the same file.
     /// - Treats `add_library_path` and `library_paths` entries as target paths
     ///   inside `root` (stripping a leading `root` prefix automatically so paths
     ///   are not double-prefixed, and never reading outside `root`).
@@ -367,7 +369,7 @@ impl DependencyAnalyzer {
             return match Object::parse(&bytes)? {
                 Object::Elf(elf) => self.analyze_elf_strict(
                     &sysroot,
-                    &open_path,
+                    file_id(&file.metadata()?, &open_path),
                     input_target_path.as_deref(),
                     &elf,
                 ),
@@ -460,7 +462,7 @@ impl DependencyAnalyzer {
     fn analyze_elf_strict(
         &self,
         sysroot: &Sysroot,
-        open_path: &Path,
+        root_id: FileId,
         input_target_path: Option<&str>,
         root_elf: &Elf<'_>,
     ) -> Result<AnalysisReport, Error> {
@@ -539,11 +541,9 @@ impl DependencyAnalyzer {
         let mut libraries: HashMap<String, Library> = HashMap::new();
         let mut rejected_candidates: HashMap<String, Vec<RejectedCandidate>> = HashMap::new();
 
-        let mut expanded_realpaths: HashSet<(PathBuf, Option<String>)> = HashSet::new();
-        if let Ok(canon) = fs::canonicalize(open_path) {
-            expanded_realpaths.insert((canon, root_origin.clone()));
-        }
-        expanded_realpaths.insert((open_path.to_path_buf(), root_origin));
+        // Lookup keys identify edges, but only the first load of a file sets
+        // its search context. None denotes the input itself in a cycle.
+        let mut loaded = HashMap::from([(root_id, None::<String>)]);
 
         while let Some(item) = queue.pop_front() {
             if libraries.contains_key(&item.library_key) {
@@ -620,6 +620,35 @@ impl DependencyAnalyzer {
             }
 
             if let Some((candidate_target, resolved, cand_info)) = resolved_entry {
+                let path = sysroot.candidate_host_path(&candidate_target);
+                if let Some(first_key) = loaded.get(&cand_info.id) {
+                    let (first_needed, rpath, realpath) = match first_key {
+                        Some(key) => {
+                            let first = &libraries[key];
+                            (&first.needed, &first.rpath, first.realpath.clone())
+                        }
+                        None => (&needed, &root_ctx.reported_rpath, Some(resolved.host_path)),
+                    };
+                    for (raw, key) in cand_info.needed.into_iter().zip(first_needed) {
+                        edges.push(DependencyEdge {
+                            from: Some(item.library_key.clone()),
+                            needed: raw,
+                            library_key: key.clone(),
+                        });
+                    }
+                    libraries.insert(
+                        item.library_key.clone(),
+                        Library {
+                            name: item.library_key,
+                            path,
+                            realpath,
+                            needed: first_needed.clone(),
+                            rpath: rpath.clone(),
+                        },
+                    );
+                    continue;
+                }
+                loaded.insert(cand_info.id, Some(item.library_key.clone()));
                 let child_origin = target_parent(&candidate_target).map(|dir| {
                     sysroot
                         .resolve_dir(&dir)
@@ -638,9 +667,7 @@ impl DependencyAnalyzer {
                     &item.inherited_rpaths,
                 );
 
-                let host_realpath = resolved.host_path;
                 let mut child_needed = Vec::with_capacity(cand_info.needed.len());
-                let mut pending_children = Vec::with_capacity(cand_info.needed.len());
                 for raw_dep in cand_info.needed {
                     let (dep_key, expanded_target) =
                         resolve_dependency_key(&raw_dep, child_origin.as_deref());
@@ -650,32 +677,24 @@ impl DependencyAnalyzer {
                         needed: raw_dep,
                         library_key: dep_key.clone(),
                     });
-                    pending_children.push((dep_key, expanded_target));
+                    if !libraries.contains_key(&dep_key) {
+                        queue.push_back(QueueItem {
+                            library_key: dep_key,
+                            expanded_target,
+                            direct_search: child_ctx.direct_search.clone(),
+                            inherited_rpaths: child_ctx.next_inherited.clone(),
+                        });
+                    }
                 }
 
-                let should_expand =
-                    expanded_realpaths.insert((host_realpath.clone(), child_origin));
                 let library = Library {
                     name: item.library_key.clone(),
-                    path: sysroot.candidate_host_path(&candidate_target),
-                    realpath: Some(host_realpath),
+                    path,
+                    realpath: Some(resolved.host_path),
                     needed: child_needed,
                     rpath: child_ctx.reported_rpath,
                 };
                 libraries.insert(item.library_key, library);
-
-                if should_expand {
-                    for (dep_key, expanded_target) in pending_children {
-                        if !libraries.contains_key(&dep_key) {
-                            queue.push_back(QueueItem {
-                                library_key: dep_key,
-                                expanded_target,
-                                direct_search: child_ctx.direct_search.clone(),
-                                inherited_rpaths: child_ctx.next_inherited.clone(),
-                            });
-                        }
-                    }
-                }
             } else {
                 let fallback_path = rejected_candidates
                     .get(&item.library_key)
@@ -1563,7 +1582,24 @@ fn compute_elf_search_context(
     }
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata, _: &Path) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata, resolved: &Path) -> FileId {
+    resolved.to_path_buf()
+}
+
 struct StrictElfCandidateInfo {
+    id: FileId,
     rpaths: Vec<String>,
     runpaths: Vec<String>,
     needed: Vec<String>,
@@ -1589,6 +1625,7 @@ fn inspect_elf_candidate(
         Object::Elf(cand_elf) => {
             if elf::elf_is_compatible(root_elf, &cand_elf) {
                 Ok(StrictElfCandidateInfo {
+                    id: file_id(&meta, host_path),
                     rpaths: cand_elf.rpaths.iter().map(ToString::to_string).collect(),
                     runpaths: cand_elf.runpaths.iter().map(ToString::to_string).collect(),
                     needed: cand_elf.libraries.iter().map(ToString::to_string).collect(),

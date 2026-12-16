@@ -1452,16 +1452,74 @@ fn test_origin_dt_needed_from_distinct_parents_and_edges() {
         );
         assert_eq!(
             shared_report.tree.libraries["/dir_b/shared.so"].needed,
-            vec!["/dir_b/local.so"]
+            vec!["/dir_a/local.so"]
         );
         assert!(shared_report.tree.libraries["/dir_a/local.so"].found());
-        assert!(!shared_report.tree.libraries["/dir_b/local.so"].found());
+        assert!(!shared_report.tree.libraries.contains_key("/dir_b/local.so"));
         assert!(has_edge(
             &shared_report.edges,
             Some("/dir_b/shared.so"),
             "$ORIGIN/local.so",
-            "/dir_b/local.so"
+            "/dir_a/local.so"
         ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_reuse_first_load_without_supplying_unreachable_libraries() {
+    let tmp = TempDir::new("first_load");
+    let root = tmp.path();
+    let app = root.join("app");
+    let first = "/one/shared.so";
+    ElfFixture::aarch64()
+        .needed(&["$ORIGIN/local.so"])
+        .write_to(&root.join("one/shared.so"));
+    ElfFixture::aarch64().write_to(&root.join("one/local.so"));
+    // Only the second origin can supply x.so. Its local.so also closes a cycle.
+    ElfFixture::aarch64()
+        .runpaths(&["$ORIGIN"])
+        .needed(&[first, "x.so"])
+        .write_to(&root.join("two/local.so"));
+    ElfFixture::aarch64().write_to(&root.join("two/x.so"));
+    ElfFixture::aarch64()
+        .needed(&["/three/c.so"])
+        .write_to(&root.join("three/b.so"));
+    ElfFixture::aarch64()
+        .needed(&["x.so"])
+        .write_to(&root.join("three/c.so"));
+    symlink_path(first, &root.join("two/link.so"));
+    fs::hard_link(root.join("one/shared.so"), root.join("two/hard.so")).unwrap();
+
+    for alias in ["/two/link.so", "/two/hard.so"] {
+        for (a, b, local, found) in [
+            (first, alias, "/one/local.so", false),
+            (alias, first, "/two/local.so", true),
+        ] {
+            ElfFixture::aarch64()
+                .needed(&[a, b, "/three/b.so"])
+                .write_to(&app);
+            let report = DependencyAnalyzer::new(root.into())
+                .strict_sysroot(true)
+                .analyze_with_diagnostics(&app)
+                .unwrap();
+            let libs = &report.tree.libraries;
+            assert_eq!(libs["x.so"].found(), found, "first load: {a}");
+            for key in [a, b] {
+                assert_eq!(libs[key].needed, [local]);
+                assert!(
+                    report
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from.as_deref() == Some(key)
+                            && edge.needed == "$ORIGIN/local.so"
+                            && edge.library_key == local)
+                );
+            }
+            for edge in &report.edges {
+                assert!(libs.contains_key(&edge.library_key));
+            }
+        }
     }
 }
 

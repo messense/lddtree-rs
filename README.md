@@ -77,6 +77,8 @@ for (name, lib) in &report.tree.libraries {
 }
 ```
 
+The first load of a shared object determines its `$ORIGIN` and dependencies. Aliases keep their own lookup keys and edges, but reuse that first load's dependencies. Strict mode identifies files by device and inode on Unix and by resolved path elsewhere. Distinct objects can each request `$ORIGIN/local.so` and resolve it to different libraries.
+
 ## Command line utility
 
 There is also a simple CLI utility which can be installed via:
