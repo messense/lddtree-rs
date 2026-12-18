@@ -3,8 +3,9 @@ use goblin::{
     elf::{
         Elf,
         header::{
-            EI_OSABI, ELFOSABI_GNU, ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM, EM_MIPS, EM_PPC,
-            EM_PPC64, EM_RISCV, EM_S390, EM_X86_64,
+            EI_ABIVERSION, EI_OSABI, ELFOSABI_GNU, ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM,
+            EM_MIPS, EM_PPC, EM_PPC64, EM_RISCV, EM_S390, EM_SPARC, EM_SPARC32PLUS, EM_SPARCV9,
+            EM_X86_64, Header,
         },
     },
 };
@@ -14,6 +15,23 @@ use crate::{BinaryFormat, InspectDylib};
 const EM_LOONGARCH: u16 = 258;
 const EF_ARM_ABI_FLOAT_SOFT: u32 = 0x200;
 const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
+
+pub(crate) fn valid_abi_version(header: &Header) -> bool {
+    // glibc's libc-abis assigns UNIQUE and ABSOLUTE on all targets, plus
+    // IFUNC on selected targets. MIPS has its own list for both OSABIs.
+    let max = match (header.e_ident[EI_OSABI], header.e_machine) {
+        (ELFOSABI_NONE | ELFOSABI_GNU, EM_MIPS) => 5,
+        (ELFOSABI_NONE, _) => 0,
+        (
+            ELFOSABI_GNU,
+            EM_386 | EM_X86_64 | EM_PPC | EM_PPC64 | EM_RISCV | EM_SPARC | EM_SPARC32PLUS
+            | EM_SPARCV9,
+        ) => 3,
+        (ELFOSABI_GNU, _) => 2,
+        _ => return true,
+    };
+    header.e_ident[EI_ABIVERSION] <= max
+}
 
 fn arm_is_hard_float(elf: &Elf<'_>) -> bool {
     (elf.header.e_flags & EF_ARM_ABI_FLOAT_HARD) != 0

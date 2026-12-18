@@ -6,10 +6,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use goblin::elf::{
-    dynamic::{DT_NEEDED, DT_NULL, DT_RPATH, DT_RUNPATH, DT_STRSZ, DT_STRTAB},
+    dynamic::{
+        DF_1_PIE, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RPATH, DT_RUNPATH, DT_SONAME, DT_STRSZ,
+        DT_STRTAB,
+    },
     header::{
         ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_FREEBSD, ELFOSABI_GNU,
-        ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM, EM_X86_64, ET_DYN, EV_CURRENT,
+        ELFOSABI_NONE, EM_386, EM_AARCH64, EM_ARM, EM_MIPS, EM_X86_64, ET_DYN, EV_CURRENT,
     },
     program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_INTERP, PT_LOAD},
 };
@@ -53,6 +56,8 @@ struct ElfFixture {
     osabi: u8,
     flags: u32,
     interpreter: Option<String>,
+    soname: Option<String>,
+    pie: bool,
     needed: Vec<String>,
     rpaths: Vec<String>,
     runpaths: Vec<String>,
@@ -67,6 +72,8 @@ impl ElfFixture {
             osabi: ELFOSABI_NONE,
             flags: 0,
             interpreter: None,
+            soname: None,
+            pie: false,
             needed: Vec::new(),
             rpaths: Vec::new(),
             runpaths: Vec::new(),
@@ -109,6 +116,11 @@ impl ElfFixture {
 
     fn needed(mut self, libs: &[&str]) -> Self {
         self.needed = libs.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+
+    fn soname(mut self, name: &str) -> Self {
+        self.soname = Some(name.into());
         self
     }
 
@@ -173,6 +185,12 @@ impl ElfFixture {
         };
 
         let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
+        if self.pie {
+            dyn_entries.push((DT_FLAGS_1, DF_1_PIE));
+        }
+        if let Some(name) = &self.soname {
+            dyn_entries.push((DT_SONAME, push_str(name)));
+        }
         for lib in &self.needed {
             let off = push_str(lib);
             dyn_entries.push((DT_NEEDED, off));
@@ -905,7 +923,9 @@ fn test_cross_arch_multiarch_compatibility_and_diagnostics() {
     let good_mixed = late.join("libmixed.so");
     ElfFixture::aarch64().write_to(&good_mixed);
 
-    ElfFixture::x86_64().write_to(&early.join("libwrongarch.so"));
+    ElfFixture::x86_64()
+        .needed(&["foreign-child.so"])
+        .write_to(&early.join("libwrongarch.so"));
     ElfFixture::i386().write_to(&early.join("libwrongclass.so"));
     ElfFixture::aarch64()
         .osabi(ELFOSABI_FREEBSD)
@@ -931,6 +951,13 @@ fn test_cross_arch_multiarch_compatibility_and_diagnostics() {
         .analyze_with_diagnostics(&app)
         .unwrap();
 
+    assert!(!report.tree.libraries.contains_key("foreign-child.so"));
+    assert!(
+        !report
+            .edges
+            .iter()
+            .any(|edge| edge.needed == "foreign-child.so")
+    );
     assert_eq!(
         report.tree.libraries["libmixed.so"].realpath.as_deref(),
         Some(fs::canonicalize(&good_mixed).unwrap().as_path())
@@ -1271,6 +1298,235 @@ fn test_runpath_overrides_inherited_rpath_while_preserving_inheritance() {
         report.tree.libraries["c.so"].realpath.as_deref(),
         Some(fs::canonicalize(&one_c).unwrap().as_path())
     );
+}
+
+#[test]
+fn loaded_soname_preempts_search_and_unused_children() {
+    let tmp = TempDir::new("soname");
+    let root = tmp.path();
+    let app = root.join("app");
+    let elf = ElfFixture::x86_64();
+    elf.clone()
+        .needed(&["/a/plugin.so", "/b/plugin.so", "/c/live.so"])
+        .write_to(&app);
+    elf.clone()
+        .needed(&["$ORIGIN/libcodec.so"])
+        .write_to(&root.join("a/plugin.so"));
+    elf.clone()
+        .soname("libcodec.so")
+        .needed(&["$ORIGIN/helper.so"])
+        .write_to(&root.join("a/libcodec.so"));
+    elf.clone()
+        .runpaths(&["/b"])
+        .needed(&["libcodec.so"])
+        .write_to(&root.join("b/plugin.so"));
+    elf.clone()
+        .runpaths(&["/unused"])
+        .needed(&["libextra.so", "ghost.so"])
+        .write_to(&root.join("b/libcodec.so"));
+    elf.clone()
+        .needed(&["/live/child.so"])
+        .write_to(&root.join("c/live.so"));
+    elf.clone()
+        .runpaths(&["/live"])
+        .needed(&["libcodec.so", "libextra.so"])
+        .write_to(&root.join("live/child.so"));
+    elf.write_to(&root.join("unused/libextra.so"));
+    for present in [false, true] {
+        if present {
+            fs::rename(
+                root.join("unused/libextra.so"),
+                root.join("live/libextra.so"),
+            )
+            .unwrap();
+        }
+        let report = DependencyAnalyzer::new(root.into())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&app)
+            .unwrap();
+        let libs = &report.tree.libraries;
+        assert_eq!(
+            libs["libcodec.so"].realpath,
+            libs["/a/libcodec.so"].realpath
+        );
+        assert_eq!(libs["libcodec.so"].needed, ["/a/helper.so"]);
+        assert!(
+            report
+                .edges
+                .iter()
+                .any(|edge| edge.from.as_deref() == Some("libcodec.so")
+                    && edge.needed == "$ORIGIN/helper.so"
+                    && edge.library_key == "/a/helper.so")
+        );
+        assert!(!libs.contains_key("ghost.so"));
+        assert_eq!(libs["libextra.so"].found(), present);
+        for parent in ["/b/plugin.so", "/live/child.so"] {
+            assert!(
+                report
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from.as_deref() == Some(parent)
+                        && edge.needed == "libcodec.so"
+                        && edge.library_key == "libcodec.so")
+            );
+        }
+    }
+
+    // A second explicit path is a distinct request even with the same SONAME.
+    elf.clone()
+        .soname("libcodec.so")
+        .write_to(&root.join("b/libcodec.so"));
+    elf.clone()
+        .needed(&["$ORIGIN/libcodec.so"])
+        .write_to(&root.join("b/plugin.so"));
+    let report = DependencyAnalyzer::new(root.into())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(&app)
+        .unwrap();
+    let libs = &report.tree.libraries;
+    for dir in ["a", "b"] {
+        let key = format!("/{dir}/libcodec.so");
+        assert_eq!(
+            libs[&key].realpath,
+            Some(fs::canonicalize(root.join(&key[1..])).unwrap())
+        );
+        assert!(
+            report
+                .edges
+                .iter()
+                .any(|edge| edge.needed == "$ORIGIN/libcodec.so" && edge.library_key == key)
+        );
+    }
+    assert_eq!(
+        libs["libcodec.so"].realpath,
+        libs["/a/libcodec.so"].realpath
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loop_after_foreign_candidate_reports_the_loop() {
+    let tmp = TempDir::new("loop_after_foreign");
+    let root = tmp.path();
+    let app = root.join("app");
+    ElfFixture::x86_64()
+        .runpaths(&["/early:/loop:/late"])
+        .needed(&["x.so"])
+        .write_to(&app);
+    ElfFixture::aarch64().write_to(&root.join("early/x.so"));
+    symlink_path("x.so", &root.join("loop/x.so"));
+    ElfFixture::x86_64().write_to(&root.join("late/x.so"));
+    let report = DependencyAnalyzer::new(root.into())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(app)
+        .unwrap();
+    assert!(!report.tree.libraries["x.so"].found());
+    assert_eq!(
+        report.tree.libraries["x.so"].path,
+        fs::canonicalize(root).unwrap().join("loop/x.so")
+    );
+    assert_eq!(
+        report.rejected_candidates["x.so"][1].target_path.as_deref(),
+        Some("/loop/x.so")
+    );
+}
+
+#[test]
+fn abi_version_limits_depend_on_machine_and_osabi() {
+    let tmp = TempDir::new("abi_versions");
+    let root = tmp.path();
+    let app = root.join("app");
+    for (machine, osabi, max) in [
+        (EM_X86_64, ELFOSABI_NONE, 0),
+        (EM_X86_64, ELFOSABI_GNU, 3),
+        (EM_AARCH64, ELFOSABI_GNU, 2),
+        (EM_MIPS, ELFOSABI_NONE, 5),
+        (EM_MIPS, ELFOSABI_GNU, 5),
+    ] {
+        let elf = ElfFixture {
+            machine,
+            ..ElfFixture::x86_64()
+        };
+        elf.clone()
+            .needed(&["/ok.so", "/invalid.so"])
+            .write_to(&app);
+        let mut bytes = elf.osabi(osabi).build();
+        bytes[goblin::elf::header::EI_ABIVERSION] = max;
+        fs::write(root.join("ok.so"), &bytes).unwrap();
+        bytes[goblin::elf::header::EI_ABIVERSION] = max + 1;
+        fs::write(root.join("invalid.so"), &bytes).unwrap();
+        let report = DependencyAnalyzer::new(root.into())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&app)
+            .unwrap();
+        assert!(report.tree.libraries["/ok.so"].found(), "{machine}/{osabi}");
+        assert!(
+            !report.tree.libraries["/invalid.so"].found(),
+            "{machine}/{osabi}"
+        );
+    }
+}
+
+#[test]
+fn pie_dependency_does_not_contribute_children() {
+    let tmp = TempDir::new("pie");
+    let root = tmp.path();
+    let app = root.join("app");
+    let pie = ElfFixture {
+        pie: true,
+        ..ElfFixture::x86_64()
+    };
+    pie.clone().needed(&["/plugin.so"]).write_to(&app);
+    pie.needed(&["child.so"]).write_to(&root.join("plugin.so"));
+    let report = DependencyAnalyzer::new(root.into())
+        .strict_sysroot(true)
+        .analyze_with_diagnostics(app)
+        .unwrap();
+    assert!(!report.tree.libraries["/plugin.so"].found());
+    assert!(!report.tree.libraries.contains_key("child.so"));
+    assert_eq!(report.edges.len(), 1);
+}
+
+#[test]
+fn foreign_headers_allow_fallback_but_malformed_objects_block_it() {
+    let tmp = TempDir::new("fallback");
+    let root = tmp.path();
+    let app = root.join("app");
+    let elf = ElfFixture::x86_64();
+    elf.clone()
+        .runpaths(&["/early:/late"])
+        .needed(&["libcodec.so"])
+        .write_to(&app);
+    elf.write_to(&root.join("late/libcodec.so"));
+    fs::create_dir(root.join("early")).unwrap();
+    let foreign = ElfFixture::aarch64().build();
+    let mut invalid_abi = elf.clone().osabi(ELFOSABI_GNU).build();
+    invalid_abi[goblin::elf::header::EI_ABIVERSION] = 9;
+    let mut bad_phentsize = elf.build();
+    bad_phentsize[54..56].copy_from_slice(&1u16.to_le_bytes());
+    let mut no_dynamic = elf.build();
+    no_dynamic[64 + 56..64 + 60].fill(0); // Remove PT_DYNAMIC.
+    for (bytes, fallback) in [
+        (&foreign[..64], true),
+        (&foreign[..63], false),
+        (b"broken".as_slice(), false),
+        (&bad_phentsize, false),
+        (&invalid_abi, false),
+        (&no_dynamic, false),
+    ] {
+        fs::write(root.join("early/libcodec.so"), bytes).unwrap();
+        let report = DependencyAnalyzer::new(root.into())
+            .strict_sysroot(true)
+            .analyze_with_diagnostics(&app)
+            .unwrap();
+        assert_eq!(report.tree.libraries["libcodec.so"].found(), fallback);
+        let reason = &report.rejected_candidates["libcodec.so"][0].reason;
+        if fallback {
+            assert!(matches!(reason, RejectionReason::IncompatibleElf { .. }));
+        } else {
+            assert_eq!(reason, &RejectionReason::InvalidElf);
+        }
+    }
 }
 
 #[test]

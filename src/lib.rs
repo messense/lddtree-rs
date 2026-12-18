@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use fs_err as fs;
 use goblin::Object;
-use goblin::elf::{Elf, header::EI_OSABI};
+use goblin::elf::{
+    Elf,
+    header::{self, EI_OSABI},
+};
 use goblin::mach::Mach;
 use memmap2::Mmap;
 
@@ -204,8 +207,10 @@ impl DependencyAnalyzer {
     ///   unless disabled with [`use_ld_so_conf(false)`](Self::use_ld_so_conf).
     /// - Populates [`AnalysisReport::edges`] with each declared `DT_NEEDED` entry and
     ///   its resolved key in [`DependencyTree::libraries`].
-    /// - Keeps aliases as separate lookup keys, but uses the first load's origin
-    ///   and dependencies for every alias of the same file.
+    /// - Checks already loaded paths and `DT_SONAME`s before searching. Aliases
+    ///   keep separate lookup keys and reuse the first load's origin and dependencies.
+    /// - Skips foreign machines and classes. A malformed candidate stops the search
+    ///   for that dependency; see [`AnalysisReport::rejected_candidates`].
     /// - Treats `add_library_path` and `library_paths` entries as target paths
     ///   inside `root` (stripping a leading `root` prefix automatically so paths
     ///   are not double-prefixed, and never reading outside `root`).
@@ -543,10 +548,55 @@ impl DependencyAnalyzer {
 
         // Lookup keys identify edges, but only the first load of a file sets
         // its search context. None denotes the input itself in a cycle.
-        let mut loaded = HashMap::from([(root_id, None::<String>)]);
+        // Each first load emits a contiguous range of outgoing edges. Reuse
+        // those spellings and expanded keys without re-enqueuing any children.
+        #[derive(Clone)]
+        struct FirstLoad {
+            key: Option<String>,
+            edges: std::ops::Range<usize>,
+        }
+        let root = FirstLoad {
+            key: None,
+            edges: 0..edges.len(),
+        };
+        let mut loaded_names = HashMap::new();
+        if let Some(name) = root_elf.soname {
+            loaded_names.insert(name.to_owned(), root.clone());
+        }
+        let mut loaded = HashMap::from([(root_id, root)]);
 
         while let Some(item) = queue.pop_front() {
             if libraries.contains_key(&item.library_key) {
+                continue;
+            }
+            let mut reuse = |first: &FirstLoad, path: Option<PathBuf>| {
+                let mut alias = match &first.key {
+                    Some(key) => libraries[key].clone(),
+                    None => Library {
+                        name: String::new(),
+                        path: self
+                            .executable_path
+                            .clone()
+                            .expect("input path set before traversal"),
+                        realpath: self.executable_path.clone(),
+                        needed: needed.clone(),
+                        rpath: root_ctx.reported_rpath.clone(),
+                    },
+                };
+                alias.name = item.library_key.clone();
+                if let Some(path) = path {
+                    alias.path = path;
+                }
+                for index in first.edges.clone() {
+                    edges.push(DependencyEdge {
+                        from: Some(item.library_key.clone()),
+                        ..edges[index].clone()
+                    });
+                }
+                libraries.insert(item.library_key.clone(), alias);
+            };
+            if let Some(first) = loaded_names.get(&item.library_key) {
+                reuse(first, None);
                 continue;
             }
 
@@ -596,6 +646,9 @@ impl DependencyAnalyzer {
                             target_path: Some(candidate_target),
                             reason: RejectionReason::PathResolution(err.to_string()),
                         });
+                        if matches!(err, sysroot::PathResolveError::TooManySymlinks(_)) {
+                            break;
+                        }
                     }
                     Ok(Some(resolved)) => {
                         match inspect_elf_candidate(root_elf, &resolved.host_path) {
@@ -604,11 +657,15 @@ impl DependencyAnalyzer {
                                 break;
                             }
                             Err(reason) => {
+                                let skip = reason.allows_fallback();
                                 rejected.push(RejectedCandidate {
                                     path: Some(resolved.host_path),
                                     target_path: Some(resolved.target_path),
                                     reason,
                                 });
+                                if !skip {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -621,34 +678,10 @@ impl DependencyAnalyzer {
 
             if let Some((candidate_target, resolved, cand_info)) = resolved_entry {
                 let path = sysroot.candidate_host_path(&candidate_target);
-                if let Some(first_key) = loaded.get(&cand_info.id) {
-                    let (first_needed, rpath, realpath) = match first_key {
-                        Some(key) => {
-                            let first = &libraries[key];
-                            (&first.needed, &first.rpath, first.realpath.clone())
-                        }
-                        None => (&needed, &root_ctx.reported_rpath, Some(resolved.host_path)),
-                    };
-                    for (raw, key) in cand_info.needed.into_iter().zip(first_needed) {
-                        edges.push(DependencyEdge {
-                            from: Some(item.library_key.clone()),
-                            needed: raw,
-                            library_key: key.clone(),
-                        });
-                    }
-                    libraries.insert(
-                        item.library_key.clone(),
-                        Library {
-                            name: item.library_key,
-                            path,
-                            realpath,
-                            needed: first_needed.clone(),
-                            rpath: rpath.clone(),
-                        },
-                    );
+                if let Some(first) = loaded.get(&cand_info.id) {
+                    reuse(first, Some(path));
                     continue;
                 }
-                loaded.insert(cand_info.id, Some(item.library_key.clone()));
                 let child_origin = target_parent(&candidate_target).map(|dir| {
                     sysroot
                         .resolve_dir(&dir)
@@ -667,6 +700,7 @@ impl DependencyAnalyzer {
                     &item.inherited_rpaths,
                 );
 
+                let edge_start = edges.len();
                 let mut child_needed = Vec::with_capacity(cand_info.needed.len());
                 for raw_dep in cand_info.needed {
                     let (dep_key, expanded_target) =
@@ -687,6 +721,14 @@ impl DependencyAnalyzer {
                     }
                 }
 
+                let first = FirstLoad {
+                    key: Some(item.library_key.clone()),
+                    edges: edge_start..edges.len(),
+                };
+                for name in std::iter::once(candidate_target).chain(cand_info.soname) {
+                    loaded_names.entry(name).or_insert_with(|| first.clone());
+                }
+                loaded.insert(cand_info.id, first);
                 let library = Library {
                     name: item.library_key.clone(),
                     path,
@@ -698,7 +740,14 @@ impl DependencyAnalyzer {
             } else {
                 let fallback_path = rejected_candidates
                     .get(&item.library_key)
-                    .and_then(|list| list.iter().find_map(|cand| cand.path.clone()))
+                    .and_then(|list| list.last())
+                    .and_then(|cand| {
+                        cand.path.clone().or_else(|| {
+                            cand.target_path
+                                .as_deref()
+                                .map(|p| sysroot.candidate_host_path(p))
+                        })
+                    })
                     .unwrap_or_else(|| PathBuf::from(&item.library_key));
                 libraries.insert(
                     item.library_key.clone(),
@@ -1600,9 +1649,32 @@ fn file_id(_: &std::fs::Metadata, resolved: &Path) -> FileId {
 
 struct StrictElfCandidateInfo {
     id: FileId,
+    soname: Option<String>,
     rpaths: Vec<String>,
     runpaths: Vec<String>,
     needed: Vec<String>,
+}
+
+impl RejectionReason {
+    fn allows_fallback(&self) -> bool {
+        match self {
+            Self::IncompatibleElf {
+                expected_machine,
+                found_machine,
+                expected_is_64,
+                found_is_64,
+                expected_little_endian,
+                found_little_endian,
+                ..
+            } => {
+                expected_is_64 != found_is_64
+                    || (expected_little_endian == found_little_endian
+                        && expected_machine != found_machine)
+            }
+            Self::PathResolution(_) => true,
+            Self::InvalidElf => false,
+        }
+    }
 }
 
 fn inspect_elf_candidate(
@@ -1614,39 +1686,68 @@ fn inspect_elf_candidate(
     let meta = file
         .metadata()
         .map_err(|err| RejectionReason::PathResolution(err.to_string()))?;
-    if meta.len() == 0 {
+    // glibc reads a complete native ELF header before checking the class.
+    let header_size = if root_elf.is_64 {
+        header::header64::SIZEOF_EHDR
+    } else {
+        header::header32::SIZEOF_EHDR
+    };
+    if meta.len() < header_size as u64 {
         return Err(RejectionReason::InvalidElf);
     }
     // SAFETY: The file is memory-mapped read-only and we only perform read operations
     // on the mapped bytes.
     let bytes = unsafe { Mmap::map(&file) }.map_err(|_| RejectionReason::InvalidElf)?;
-    let obj = Object::parse(&bytes).map_err(|_| RejectionReason::InvalidElf)?;
-    match obj {
-        Object::Elf(cand_elf) => {
-            if elf::elf_is_compatible(root_elf, &cand_elf) {
-                Ok(StrictElfCandidateInfo {
-                    id: file_id(&meta, host_path),
-                    rpaths: cand_elf.rpaths.iter().map(ToString::to_string).collect(),
-                    runpaths: cand_elf.runpaths.iter().map(ToString::to_string).collect(),
-                    needed: cand_elf.libraries.iter().map(ToString::to_string).collect(),
-                })
-            } else {
-                Err(RejectionReason::IncompatibleElf {
-                    expected_machine: root_elf.header.e_machine,
-                    found_machine: cand_elf.header.e_machine,
-                    expected_is_64: root_elf.is_64,
-                    found_is_64: cand_elf.is_64,
-                    expected_little_endian: root_elf.little_endian,
-                    found_little_endian: cand_elf.little_endian,
-                    expected_osabi: root_elf.header.e_ident[EI_OSABI],
-                    found_osabi: cand_elf.header.e_ident[EI_OSABI],
-                    expected_flags: root_elf.header.e_flags,
-                    found_flags: cand_elf.header.e_flags,
-                })
-            }
-        }
-        _ => Err(RejectionReason::InvalidElf),
+    // Foreign objects need not have readable program or section tables.
+    let header = Elf::parse_header(&bytes).map_err(|_| RejectionReason::InvalidElf)?;
+    let is_64 = header.e_ident[header::EI_CLASS] == header::ELFCLASS64;
+    let little_endian = header.e_ident[header::EI_DATA] == header::ELFDATA2LSB;
+    let incompatible = || RejectionReason::IncompatibleElf {
+        expected_machine: root_elf.header.e_machine,
+        found_machine: header.e_machine,
+        expected_is_64: root_elf.is_64,
+        found_is_64: is_64,
+        expected_little_endian: root_elf.little_endian,
+        found_little_endian: little_endian,
+        expected_osabi: root_elf.header.e_ident[EI_OSABI],
+        found_osabi: header.e_ident[EI_OSABI],
+        expected_flags: root_elf.header.e_flags,
+        found_flags: header.e_flags,
+    };
+    if is_64 != root_elf.is_64 || little_endian != root_elf.little_endian {
+        return Err(incompatible());
     }
+    if header.e_ident[header::EI_VERSION] != header::EV_CURRENT
+        || header.e_version != u32::from(header::EV_CURRENT)
+    {
+        return Err(RejectionReason::InvalidElf);
+    }
+    if header.e_machine != root_elf.header.e_machine {
+        return Err(incompatible());
+    }
+    let phentsize = if is_64 {
+        goblin::elf64::program_header::SIZEOF_PHDR
+    } else {
+        goblin::elf32::program_header::SIZEOF_PHDR
+    };
+    if usize::from(header.e_phentsize) != phentsize || !elf::valid_abi_version(&header) {
+        return Err(RejectionReason::InvalidElf);
+    }
+    let elf = Elf::parse(&bytes).map_err(|_| RejectionReason::InvalidElf)?;
+    if !elf::elf_is_compatible(root_elf, &elf) {
+        return Err(incompatible());
+    }
+    // ET_DYN alone also matches position-independent executables (DF_1_PIE).
+    if !elf.is_lib || elf.dynamic.as_ref().is_none_or(|d| d.dyns.is_empty()) {
+        return Err(RejectionReason::InvalidElf);
+    }
+    Ok(StrictElfCandidateInfo {
+        id: file_id(&meta, host_path),
+        soname: elf.soname.map(str::to_owned),
+        rpaths: elf.rpaths.into_iter().map(str::to_owned).collect(),
+        runpaths: elf.runpaths.into_iter().map(str::to_owned).collect(),
+        needed: elf.libraries.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 fn push_unique(dest: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
